@@ -85,6 +85,8 @@ export interface Source {
    * 这个源的播放链路走哪一侧。见 `ProxyMode`。
    */
   proxy_mode?: ProxyMode
+  /** 自动刷新间隔（分钟），0 = 只手动刷新。 */
+  refresh_interval_min?: number
   /** 老字段，等价于 `proxy_mode === 'handshake'`。 */
   proxy_enabled?: boolean
 }
@@ -157,6 +159,8 @@ export interface SourceInput {
    * 界面写「流量全走服务端」而实际只反代首地址，已拆开。
    */
   proxy_mode?: ProxyMode
+  /** 自动刷新间隔（分钟），0 = 只手动刷新。 */
+  refresh_interval_min?: number
   /**
    * 老字段，等价于 `proxy_mode === 'handshake'`。
    * 服务端仍读写它，但新代码以 `proxy_mode` 为准。

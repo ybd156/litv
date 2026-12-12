@@ -35,6 +35,17 @@ import (
 // 做成包级变量复用：每次请求新建 Transport 会漏空闲连接。
 var logoClient = safedial.DefaultPolicy().Client(15 * time.Second)
 
+// SetAllowLoopback 只给测试用：httptest 起在 127.0.0.1，而默认策略拒绝回环
+// ——那条拒绝是防「源里写个 http://127.0.0.1:9000 让 NAS 打自己的管理口」的正面防线，
+// 不能为了测试放宽，所以只提供一个显式的注入点，并且调用方有责任恢复。
+func SetAllowLoopback(v bool) {
+	if v {
+		logoClient = safedial.Policy{AllowLoopback: true}.Client(15 * time.Second)
+		return
+	}
+	logoClient = safedial.DefaultPolicy().Client(15 * time.Second)
+}
+
 // MaxBytes 单个台标大小上限。台标是缩略图，2MB 已经非常宽松。
 const MaxBytes = 2 << 20
 

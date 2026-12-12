@@ -54,7 +54,7 @@ func scanUser(row *sql.Row) (*User, error) {
 func (s *Store) ListSources(ctx context.Context) ([]Source, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id,name,type,url,enabled,last_fetch_at,last_error,channel_count,created_at,user_agent,
-		        parsed_count,last_result_json,proxy_enabled,proxy_mode
+		        parsed_count,last_result_json,proxy_enabled,proxy_mode,refresh_interval_min
 		 FROM sources ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -66,7 +66,8 @@ func (s *Store) ListSources(ctx context.Context) ([]Source, error) {
 		var en, pe int
 		var pm string
 		if err := rows.Scan(&v.ID, &v.Name, &v.Type, &v.URL, &en, &v.LastFetchAt, &v.LastError,
-			&v.ChannelCount, &v.CreatedAt, &v.UserAgent, &v.ParsedCount, &v.LastResultJSON, &pe, &pm); err != nil {
+			&v.ChannelCount, &v.CreatedAt, &v.UserAgent, &v.ParsedCount, &v.LastResultJSON, &pe, &pm,
+			&v.RefreshIntervalMin); err != nil {
 			return nil, err
 		}
 		v.Enabled = en != 0
@@ -87,10 +88,11 @@ func (s *Store) GetSource(ctx context.Context, id int64) (*Source, error) {
 	var pm string
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id,name,type,url,enabled,last_fetch_at,last_error,channel_count,created_at,user_agent,
-		        parsed_count,last_result_json,proxy_enabled,proxy_mode
+		        parsed_count,last_result_json,proxy_enabled,proxy_mode,refresh_interval_min
 		 FROM sources WHERE id=?`, id).
 		Scan(&v.ID, &v.Name, &v.Type, &v.URL, &en, &v.LastFetchAt, &v.LastError,
-			&v.ChannelCount, &v.CreatedAt, &v.UserAgent, &v.ParsedCount, &v.LastResultJSON, &pe, &pm)
+			&v.ChannelCount, &v.CreatedAt, &v.UserAgent, &v.ParsedCount, &v.LastResultJSON, &pe, &pm,
+			&v.RefreshIntervalMin)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -107,9 +109,10 @@ func (s *Store) GetSource(ctx context.Context, id int64) (*Source, error) {
 func (s *Store) CreateSource(ctx context.Context, v Source) (int64, error) {
 	mode := effectiveProxyMode(v)
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO sources(name,type,url,enabled,created_at,user_agent,proxy_enabled,proxy_mode) VALUES(?,?,?,?,?,?,?,?)`,
+		`INSERT INTO sources(name,type,url,enabled,created_at,user_agent,proxy_enabled,proxy_mode,
+		                     refresh_interval_min) VALUES(?,?,?,?,?,?,?,?,?)`,
 		v.Name, v.Type, v.URL, boolInt(v.Enabled), Now(), v.UserAgent,
-		boolInt(mode == ProxyModeHandshake), mode)
+		boolInt(mode == ProxyModeHandshake), mode, v.RefreshIntervalMin)
 	if err != nil {
 		return 0, err
 	}
@@ -120,9 +123,10 @@ func (s *Store) CreateSource(ctx context.Context, v Source) (int64, error) {
 func (s *Store) UpdateSource(ctx context.Context, v Source) error {
 	mode := effectiveProxyMode(v)
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE sources SET name=?,type=?,url=?,enabled=?,user_agent=?,proxy_enabled=?,proxy_mode=? WHERE id=?`,
+		`UPDATE sources SET name=?,type=?,url=?,enabled=?,user_agent=?,proxy_enabled=?,proxy_mode=?,
+		                   refresh_interval_min=? WHERE id=?`,
 		v.Name, v.Type, v.URL, boolInt(v.Enabled), v.UserAgent,
-		boolInt(mode == ProxyModeHandshake), mode, v.ID)
+		boolInt(mode == ProxyModeHandshake), mode, v.RefreshIntervalMin, v.ID)
 	return err
 }
 

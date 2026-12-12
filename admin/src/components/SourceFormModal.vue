@@ -21,6 +21,7 @@ const form = reactive<SourceInput>({
   user_agent: '',
   proxy_mode: 'off',
   proxy_enabled: false,
+  refresh_interval_min: 0,
 })
 const errors = reactive<{ name: string; url: string }>({ name: '', url: '' })
 
@@ -101,6 +102,7 @@ watch(
     // 老字段跟新字段一起维护：老服务端只认 proxy_enabled，
     // 新服务端以 proxy_mode 为准。两边都给，升级期间都不会丢设置。
     form.proxy_enabled = form.proxy_mode === 'handshake'
+    form.refresh_interval_min = s?.refresh_interval_min ?? 0
   },
 )
 
@@ -126,6 +128,7 @@ async function submit(): Promise<void> {
       user_agent: (form.user_agent ?? '').trim(),
       proxy_mode: form.proxy_mode,
       proxy_enabled: form.proxy_mode === 'handshake',
+      refresh_interval_min: form.refresh_interval_min ?? 0,
     }
     if (props.source?.id) {
       await sourcesApi.updateSource(props.source.id, payload)
@@ -200,6 +203,22 @@ function close(): void {
           <NSwitch v-model:value="form.enabled" />
           <span class="tip">关掉后不会自动刷新，但频道还在</span>
         </NSpace>
+      </NFormItem>
+
+      <NFormItem label="自动刷新">
+        <NInputNumber
+          v-model:value="form.refresh_interval_min"
+          :min="0"
+          :max="10080"
+          :step="30"
+          style="width: 200px"
+        >
+          <template #suffix>分钟</template>
+        </NInputNumber>
+        <p class="tip">
+          0 = 只在你点「刷新」时拉取。大于 0 时服务端每分钟检查一次，到点自动重抓。
+          不同源更新频率差很多：官方源可以 30~60，聚合源一天一次就够。
+        </p>
       </NFormItem>
 
       <NFormItem label="播放链路">

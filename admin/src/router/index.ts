@@ -31,6 +31,18 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '频道管理' },
   },
   {
+    path: '/logos',
+    name: 'logos',
+    component: () => import('@/views/LogosView.vue'),
+    meta: { title: '台标' },
+  },
+  {
+    path: '/logs',
+    name: 'logs',
+    component: () => import('@/views/LogsView.vue'),
+    meta: { title: '日志', edgeUnsupported: true },
+  },
+  {
     path: '/epg',
     name: 'epg',
     component: () => import('@/views/EpgView.vue'),

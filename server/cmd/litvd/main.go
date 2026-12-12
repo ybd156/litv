@@ -28,6 +28,7 @@ import (
 	"github.com/litv/litv/server/internal/dlna"
 	"github.com/litv/litv/server/internal/epg"
 	"github.com/litv/litv/server/internal/logo"
+	"github.com/litv/litv/server/internal/logring"
 	"github.com/litv/litv/server/internal/probe"
 	"github.com/litv/litv/server/internal/record"
 	"github.com/litv/litv/server/internal/remux"
@@ -125,6 +126,7 @@ func main() {
 	defer hub.Close()
 
 	a := api.New(cfg, st, hub, version)
+	a.SetLogRing(logRing)
 	a.SetTimeshift(tsMgr)
 	// 管理台保存设置要写回真实配置文件，不能靠猜。
 	a.SetConfigPath(resolvedCfgPath)
@@ -482,6 +484,10 @@ func main() {
 		slog.Warn("EPG 已启用但没有配置 refresh_cron，不会自动刷新")
 	}
 
+	// 源自动刷新：每个源自己的 refresh_interval_min（0 = 只手动）。
+	// 与 EPG 定时是两件事：这里刷的是**源清单**（频道/线路），不是节目单。
+	a.StartSourceAutoRefresh(ctx)
+
 	// 通知 cmd/main：服务已就绪（它靠这个判断 start 是否成功）
 	slog.Info("LITV 启动完成", "version", version, "port", cfg.Server.Port)
 
@@ -572,7 +578,17 @@ func writePortFile(cfgPath string, port int) {
 	}
 }
 
+// logRing 是「日志」页读的内存环形缓冲。setupLogger 建它，
+// main 把它交给 API。进程重启即清空——那是设计，不是缺陷：
+// 跨重启的历史在 audit_logs 和 docker logs 里，不在这里。
+var logRing *logring.Ring
+
 func setupLogger() {
 	// 级别用 LevelVar 持有：管理台改 log_level 后能立即生效，不必重启。
+	// 外面再包一层 tee，把同样的记录留一份给管理台的「日志」页。
+	logRing = logring.New(3000)
+	config.SetHandlerWrapper(func(h slog.Handler) slog.Handler {
+		return logring.NewTee(h, logRing)
+	})
 	config.InstallLogger(os.Getenv("LITV_LOG_LEVEL"))
 }

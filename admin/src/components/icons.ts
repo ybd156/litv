@@ -20,6 +20,8 @@ export type IconName =
   | 'down'
   | 'play'
   | 'user'
+  | 'image'
+  | 'logs'
 
 export const ICON_PATHS: Record<IconName, string> = {
   dashboard:
@@ -46,4 +48,7 @@ export const ICON_PATHS: Record<IconName, string> = {
   down: '<path d="M12 5v14M6 13l6 6 6-6"/>',
   play: '<path d="M8 5.2 19 12 8 18.8z"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4.5 20.5c0-3.8 3.4-5.8 7.5-5.8s7.5 2 7.5 5.8"/>',
+  image:
+    '<rect x="3" y="4.5" width="18" height="15" rx="2.2"/><circle cx="8.4" cy="10" r="1.6"/><path d="m4 17 5-4.6 3.8 3.4 3.2-2.6 4 3.8"/>',
+  logs: '<path d="M4 6h16M4 11h16M4 16h9M4 20h6"/>',
 }

@@ -61,6 +61,7 @@ export const seedSources: Source[] = [
     last_fetch_at: minutesAgo(12),
     last_error: null,
     error: null,
+    refresh_interval_min: 60,
     channel_count: 22,
     parsed_count: 24,
     refreshing: false,
@@ -76,6 +77,7 @@ export const seedSources: Source[] = [
     last_fetch_at: hoursAgo(3),
     last_error: null,
     error: null,
+    refresh_interval_min: 180,
     channel_count: 12,
     parsed_count: 12,
     refreshing: false,
@@ -91,6 +93,7 @@ export const seedSources: Source[] = [
     last_fetch_at: daysAgo(2),
     last_error: '拉取失败：HTTP 403 Forbidden，源站可能换了地址',
     error: '拉取失败：HTTP 403 Forbidden，源站可能换了地址',
+    refresh_interval_min: 1440,
     channel_count: 0,
   },
   {
@@ -103,6 +106,7 @@ export const seedSources: Source[] = [
     last_fetch_at: null,
     last_error: null,
     error: null,
+    refresh_interval_min: 0,
     channel_count: 0,
   },
 ]

@@ -339,6 +339,26 @@ const columns: DataTableColumns<Source> = [
     },
   },
   {
+    title: '自动刷新',
+    key: 'refresh_interval_min',
+    width: 116,
+    render: (row) => {
+      // 0 是「只手动」，不是「没设置」：源表里老记录的默认值就是 0，
+      // 显示成「—」会让人以为是缺数据。
+      const m = row.refresh_interval_min ?? 0
+      if (!m) return h('span', { class: 'mono muted' }, '手动')
+      const text = m >= 60 && m % 60 === 0 ? `${m / 60} 小时` : `${m} 分钟`
+      return h(
+        NTooltip,
+        null,
+        {
+          trigger: () => h('span', { class: 'mono' }, text),
+          default: () => `每 ${m} 分钟自动重抓一次；0 = 只手动`,
+        },
+      )
+    },
+  },
+  {
     title: '操作',
     key: 'actions',
     width: 116,

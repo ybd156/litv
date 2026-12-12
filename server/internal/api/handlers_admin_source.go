@@ -62,6 +62,8 @@ func (a *API) listSources(w http.ResponseWriter, r *http.Request) {
 			"created_at":    s.CreatedAt,
 			// K-6：解析条数与库内真数分开，前端文案取 channel_count。
 			"parsed_count": s.ParsedCount,
+			// 自动刷新间隔（分钟），0 = 只手动。管理台据此显示「自动」列。
+			"refresh_interval_min": s.RefreshIntervalMin,
 			// 管理台读取的视图键
 			"error":      s.LastError,
 			"status":     status,
@@ -95,6 +97,8 @@ func (a *API) createSource(w http.ResponseWriter, r *http.Request) {
 		ProxyMode string `json:"proxy_mode"`
 		// ProxyEnabled 是老字段，等价于 ProxyMode=="handshake"。
 		ProxyEnabled bool `json:"proxy_enabled"`
+		// RefreshIntervalMin 是自动刷新间隔（分钟），0 = 只手动。
+		RefreshIntervalMin int `json:"refresh_interval_min"`
 	}
 	if err := decode(r, &body); err != nil {
 		fail(w, http.StatusBadRequest, 1001, "参数错误: "+err.Error())
@@ -107,10 +111,15 @@ func (a *API) createSource(w http.ResponseWriter, r *http.Request) {
 	if body.Type == "" {
 		body.Type = "auto"
 	}
+	if body.RefreshIntervalMin < 0 || body.RefreshIntervalMin > maxRefreshIntervalMin {
+		fail(w, http.StatusBadRequest, 1001, "自动刷新间隔必须在 0~10080 分钟之间")
+		return
+	}
 	id, err := a.st.CreateSource(r.Context(), store.Source{
 		Name: body.Name, Type: body.Type, URL: body.URL, Enabled: true,
 		UserAgent: strings.TrimSpace(body.UserAgent),
 		ProxyMode: body.ProxyMode, ProxyEnabled: body.ProxyEnabled,
+		RefreshIntervalMin: body.RefreshIntervalMin,
 	})
 	if err != nil {
 		fail(w, http.StatusInternalServerError, 5001, err.Error())
@@ -129,15 +138,22 @@ func (a *API) updateSource(w http.ResponseWriter, r *http.Request) {
 		UserAgent    string `json:"user_agent"`
 		ProxyMode    string `json:"proxy_mode"`
 		ProxyEnabled bool   `json:"proxy_enabled"`
+		// RefreshIntervalMin 是自动刷新间隔（分钟），0 = 只手动。
+		RefreshIntervalMin int `json:"refresh_interval_min"`
 	}
 	if err := decode(r, &body); err != nil {
 		fail(w, http.StatusBadRequest, 1001, "参数错误: "+err.Error())
+		return
+	}
+	if body.RefreshIntervalMin < 0 || body.RefreshIntervalMin > maxRefreshIntervalMin {
+		fail(w, http.StatusBadRequest, 1001, "自动刷新间隔必须在 0~10080 分钟之间")
 		return
 	}
 	err := a.st.UpdateSource(r.Context(), store.Source{
 		ID: id, Name: body.Name, Type: body.Type, URL: body.URL, Enabled: body.Enabled,
 		UserAgent: strings.TrimSpace(body.UserAgent),
 		ProxyMode: body.ProxyMode, ProxyEnabled: body.ProxyEnabled,
+		RefreshIntervalMin: body.RefreshIntervalMin,
 	})
 	if err != nil {
 		fail(w, http.StatusInternalServerError, 5001, err.Error())

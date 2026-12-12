@@ -149,6 +149,8 @@
 | `POST` | `/api/v1/devices/{id}/reject` | `a.rejectDevice` | [api.go:386](../../server/internal/api/api.go#L386) |
 | `DELETE` | `/api/v1/devices/{id}` | `a.revokeDevice` | [api.go:387](../../server/internal/api/api.go#L387) |
 | `PUT` | `/api/v1/devices/{id}/config` | `a.setDeviceConfig` | [api.go:388](../../server/internal/api/api.go#L388) |
+| `POST` | `/api/v1/logos/cache` | `a.startLogoCache` | [api.go:391](../../server/internal/api/api.go#L391) |
+| `GET` | `/api/v1/logos/cache` | `a.logoCacheProgress` | [api.go:392](../../server/internal/api/api.go#L392) |
 | `POST` | `/api/v1/channels/{id}/logo` | `a.uploadLogo` | [api.go:391](../../server/internal/api/api.go#L391) |
 | `DELETE` | `/api/v1/channels/{id}/logo` | `a.deleteLogo` | [api.go:392](../../server/internal/api/api.go#L392) |
 | `POST` | `/api/v1/auth/logout-all` | `a.revokeAdminSessions` | [api.go:396](../../server/internal/api/api.go#L396) |

@@ -1,0 +1,366 @@
+<script setup lang="ts">
+import { computed, h, onMounted, onUnmounted, ref } from 'vue'
+import {
+  NButton,
+  NDataTable,
+  NInput,
+  NPagination,
+  NProgress,
+  NRadioButton,
+  NRadioGroup,
+  NTag,
+  type DataTableColumns,
+} from 'naive-ui'
+import PageHeader from '@/components/PageHeader.vue'
+import StateBlock from '@/components/StateBlock.vue'
+import Icon from '@/components/Icon.vue'
+import * as logosApi from '@/api/modules/logos'
+import { toErrorMessage } from '@/api/errors'
+import { toast } from '@/utils/feedback'
+import { canWrite } from '@/session'
+
+/**
+ * 台标：单独一页管台标，而不是塞在频道页的列里。
+ *
+ * 为什么分开：频道页那一列要同时塞启停、排序、删除、EPG 关联，
+ * 再加"这张图从哪来、要不要重抓"就挤成没法看的一行。
+ * 而且台标的状态只有四种（无 / 外链 / 本地 / 抓取失败），
+ * 单独一页按状态筛一遍就能一次处理完一批。
+ */
+const items = ref<logosApi.LogoItem[]>([])
+const total = ref(0)
+const loading = ref(false)
+const error = ref('')
+const filter = ref<'all' | 'remote' | 'local' | 'none'>('all')
+const keyword = ref('')
+const page = ref(1)
+const pageSize = 50
+
+/** 勾选的行（频道 id），批量缓存用。 */
+const selected = ref<number[]>([])
+
+const status = ref<logosApi.LogoCacheStatus | null>(null)
+const busy = ref(false)
+const oneBusy = ref(0)
+let poll: number | undefined
+
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
+const running = computed(() => status.value?.running === true)
+
+async function load(quiet = false): Promise<void> {
+  if (!quiet) loading.value = true
+  error.value = ''
+  try {
+    const r = await logosApi.listLogos({
+      filter: filter.value,
+      q: keyword.value.trim() || undefined,
+      limit: pageSize,
+      offset: (page.value - 1) * pageSize,
+    })
+    items.value = r.items
+    total.value = r.total
+  } catch (e) {
+    error.value = toErrorMessage(e)
+  } finally {
+    loading.value = false
+  }
+}
+
+function resetAndLoad(): void {
+  page.value = 1
+  selected.value = []
+  void load()
+}
+
+/** 轮询进度；`running=false` 时收尾并重载列表（缩略图要换成本地那张）。 */
+function startPolling(): void {
+  window.clearInterval(poll)
+  poll = window.setInterval(async () => {
+    try {
+      const s = await logosApi.logoCacheStatus()
+      status.value = s
+      if (!s.running) {
+        window.clearInterval(poll)
+        poll = undefined
+        await load(true)
+      }
+    } catch {
+      // 轮询失败不弹 toast：网络抖一下不该刷屏，下一次会自己好
+    }
+  }, 1500)
+}
+
+async function cacheAll(): Promise<void> {
+  busy.value = true
+  try {
+    await logosApi.startLogoCache()
+    toast.success('已开始缓存全部外链台标')
+    startPolling()
+  } catch (e) {
+    toast.error(toErrorMessage(e))
+  } finally {
+    busy.value = false
+  }
+}
+
+async function cacheSelected(): Promise<void> {
+  if (selected.value.length === 0) return
+  busy.value = true
+  try {
+    await logosApi.startLogoCache([...selected.value])
+    toast.success(`已开始缓存选中的 ${selected.value.length} 个台标`)
+    startPolling()
+  } catch (e) {
+    toast.error(toErrorMessage(e))
+  } finally {
+    busy.value = false
+  }
+}
+
+async function cacheOne(row: logosApi.LogoItem): Promise<void> {
+  oneBusy.value = row.channel_id
+  try {
+    await logosApi.startLogoCache([row.channel_id])
+    startPolling()
+  } catch (e) {
+    toast.error(toErrorMessage(e))
+  } finally {
+    oneBusy.value = 0
+  }
+}
+
+function kindTag(kind: logosApi.LogoItem['kind']): { text: string; type: 'default' | 'warning' | 'success' } {
+  switch (kind) {
+    case 'local':
+      return { text: '已本地化', type: 'success' }
+    case 'remote':
+      return { text: '外链', type: 'warning' }
+    default:
+      return { text: '无台标', type: 'default' }
+  }
+}
+
+const columns = computed<DataTableColumns<logosApi.LogoItem>>(() => [
+  { type: 'selection' },
+  {
+    title: '台标',
+    key: 'logo',
+    width: 76,
+    render: (row) =>
+      h(
+        'div',
+        { class: 'thumb-cell' },
+        row.logo
+          ? h('img', { src: row.logo, alt: row.name, class: 'thumb' })
+          : h('span', { class: 'thumb fallback' }, row.name.slice(0, 1)),
+      ),
+  },
+  {
+    title: '频道',
+    key: 'name',
+    minWidth: 160,
+    render: (row) => h('span', { class: row.enabled ? '' : 'muted' }, row.name),
+  },
+  { title: '分组', key: 'group', width: 140, ellipsis: { tooltip: true } },
+  {
+    title: '台标状态',
+    key: 'kind',
+    width: 110,
+    render: (row) => {
+      const k = kindTag(row.kind)
+      return h(NTag, { size: 'small', bordered: false, type: k.type }, { default: () => k.text })
+    },
+  },
+  {
+    title: '操作',
+    key: 'ops',
+    width: 110,
+    render: (row) =>
+      h(
+        NButton,
+        {
+          size: 'tiny',
+          secondary: true,
+          disabled: !canWrite || running.value || row.kind !== 'remote',
+          loading: oneBusy.value === row.channel_id,
+          onClick: () => void cacheOne(row),
+        },
+        { default: () => '缓存这张' },
+      ),
+  },
+])
+
+function onPage(p: number): void {
+  page.value = p
+  void load()
+}
+
+function onFilter(v: string | number): void {
+  filter.value = String(v) as 'all' | 'remote' | 'local' | 'none'
+  resetAndLoad()
+}
+
+onMounted(() => {
+  void load()
+  void logosApi
+    .logoCacheStatus()
+    .then((s) => {
+      status.value = s
+      if (s.running) startPolling()
+    })
+    .catch(() => {})
+})
+
+onUnmounted(() => window.clearInterval(poll))
+</script>
+
+<template>
+  <div class="page">
+    <PageHeader
+      title="台标"
+      subtitle="按台标状态筛频道，批量把外链图标缓存到本机。缓存后电视不再直连图床，加载更快也更稳。"
+    >
+      <template #actions>
+        <NButton secondary :loading="loading" @click="load()">
+          <template #icon><Icon name="refresh" :size="15" /></template>
+          刷新
+        </NButton>
+      </template>
+    </PageHeader>
+
+    <div class="toolbar">
+      <NRadioGroup :value="filter" size="small" @update:value="onFilter">
+        <NRadioButton value="all">全部</NRadioButton>
+        <NRadioButton value="remote">外链</NRadioButton>
+        <NRadioButton value="local">已本地化</NRadioButton>
+        <NRadioButton value="none">无台标</NRadioButton>
+      </NRadioGroup>
+
+      <NInput
+        v-model:value="keyword"
+        size="small"
+        clearable
+        placeholder="搜频道名 / 分组"
+        class="search"
+        @keyup.enter="resetAndLoad"
+        @clear="resetAndLoad"
+      >
+        <template #prefix><Icon name="search" :size="14" /></template>
+      </NInput>
+
+      <div class="grow" />
+
+      <NButton
+        v-if="selected.length > 0"
+        size="small"
+        type="primary"
+        :disabled="!canWrite || running"
+        :loading="busy"
+        @click="cacheSelected"
+      >
+        缓存选中（{{ selected.length }}）
+      </NButton>
+      <NButton size="small" secondary :disabled="!canWrite || running" :loading="busy" @click="cacheAll">
+        缓存全部外链
+      </NButton>
+    </div>
+
+    <div v-if="running && status" class="progress">
+      <NProgress
+        type="line"
+        :percentage="status.total > 0 ? Math.round((status.done / status.total) * 100) : 0"
+        :status="status.failed > 0 ? 'warning' : 'default'"
+        :height="6"
+      />
+      <span class="pi">
+        进行中 {{ status.done }}/{{ status.total }} · 成功 {{ status.cached }} · 失败 {{ status.failed }} ·
+        跳过 {{ status.skipped }}
+      </span>
+    </div>
+
+    <StateBlock
+      :loading="loading && items.length === 0"
+      :error="error"
+      :empty="!loading && !error && items.length === 0"
+      empty-title="没有符合条件的频道"
+      empty-hint="换个筛选条件或清掉搜索词试试。"
+      @retry="load()"
+    >
+      <NDataTable
+        :columns="columns"
+        :data="items"
+        :row-key="(r: logosApi.LogoItem) => r.channel_id"
+        :checked-row-keys="selected"
+        :bordered="false"
+        size="small"
+        :scroll-x="720"
+        @update:checked-row-keys="(keys: Array<string | number>) => (selected = keys as number[])"
+      />
+    </StateBlock>
+
+    <div v-if="pageCount > 1" class="pager">
+      <NPagination
+        :page="page"
+        :page-count="pageCount"
+        :page-size="pageSize"
+        :item-count="total"
+        size="small"
+        @update:page="onPage"
+      />
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.grow {
+  flex: 1 1 auto;
+}
+.search {
+  width: 240px;
+}
+.progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pi {
+  font-size: 12.5px;
+  color: #8fa3b0;
+}
+.pager {
+  display: flex;
+  justify-content: flex-end;
+}
+.thumb-cell {
+  display: flex;
+  align-items: center;
+}
+.thumb {
+  width: 44px;
+  height: 26px;
+  object-fit: contain;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.04);
+}
+.thumb.fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: #6f8593;
+}
+.muted {
+  color: #6f8593;
+}
+</style>

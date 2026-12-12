@@ -99,7 +99,9 @@ CREATE TABLE IF NOT EXISTS sources (
   last_error    TEXT NOT NULL DEFAULT '',
   channel_count INTEGER NOT NULL DEFAULT 0,
   user_agent    TEXT NOT NULL DEFAULT '',
-  created_at    INTEGER NOT NULL
+  created_at    INTEGER NOT NULL,
+  -- 自动刷新间隔（分钟）。0 = 只手动刷新，不参与定时。
+  refresh_interval_min INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS channels (
@@ -305,6 +307,10 @@ func (s *Store) migrate(ctx context.Context) error {
 		//               源站流量与带宽全部落在 NAS 上。
 		// 空串 = 不处理，客户端直连上游。
 		`ALTER TABLE sources ADD COLUMN proxy_mode TEXT NOT NULL DEFAULT ''`,
+		// 源自动刷新间隔（分钟）。0 = 只手动刷新。
+		// 为什么放源级而不是全局配置：不同源的更新频率差一个数量级
+		//（官方源几分钟一更、聚合源一天一更），一个全局值必然两头不讨好。
+		`ALTER TABLE sources ADD COLUMN refresh_interval_min INTEGER NOT NULL DEFAULT 0`,
 		// R17：设备配置版本。必须独立于 bound_at——
 		// 以前用 bound_at 当版本号，改配置时它不变，
 		// 终端永远不知道"配置该重新拉了"，管理台改了参数等于没改。

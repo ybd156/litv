@@ -516,13 +516,27 @@ func SlogLevel(v string) slog.Level {
 // 用 LevelVar 才能在不重建 handler 的前提下切级别。
 var logLevelVar slog.LevelVar
 
+// handlerWrapper 让 main 在建好 handler 之后再包一层（「日志」页要用它把记录
+// 留一份到内存环里）。放成钩子而不是直接 import logring：config 包不该依赖
+// 任何上层包，否则会绕出循环引用。
+//
+// SetLogLevel 只改 LevelVar、不重建 handler，所以包好的 tee 会一直有效；
+// 只有 InstallLogger（启动、或管理台改了 log_level 后重建）会重新套一遍。
+var handlerWrapper func(slog.Handler) slog.Handler
+
+// SetHandlerWrapper 注册 handler 包装器。传 nil 取消。
+func SetHandlerWrapper(fn func(slog.Handler) slog.Handler) { handlerWrapper = fn }
+
 // InstallLogger 用当前配置的级别安装全局 slog handler。
 //
 // 只装一次；之后再调用只会调整级别。这样管理台改 log_level 能立即生效，
 // 不需要重启服务（重启才生效的字段会在响应里明确标出来）。
 func InstallLogger(level string) {
 	logLevelVar.Set(SlogLevel(level))
-	h := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: &logLevelVar})
+	var h slog.Handler = slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: &logLevelVar})
+	if handlerWrapper != nil {
+		h = handlerWrapper(h)
+	}
 	slog.SetDefault(slog.New(h))
 }
 

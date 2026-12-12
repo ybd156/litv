@@ -37,6 +37,8 @@ const navItems: NavItem[] = [
   { key: 'channels', label: '频道管理', icon: 'channels' },
   { key: 'blocked', label: '屏蔽', icon: 'close' },
   { key: 'epg', label: 'EPG 管理', icon: 'epg' },
+  { key: 'logos', label: '台标', icon: 'image' },
+  { key: 'logs', label: '日志', icon: 'logs', edgeUnsupported: true },
   { key: 'live', label: '直播预览', icon: 'preview', edgeUnsupported: true },
   { key: 'devices', label: '终端设备', icon: 'devices' },
   { key: 'settings', label: '系统设置', icon: 'settings', edgeUnsupported: true },

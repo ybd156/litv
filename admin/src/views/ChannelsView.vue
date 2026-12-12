@@ -25,12 +25,49 @@ import Icon from '@/components/Icon.vue'
 import { useDragSort } from '@/composables/useDragSort'
 import * as channelsApi from '@/api/modules/channels'
 import * as sourcesApi from '@/api/modules/sources'
+import * as logosApi from '@/api/modules/logos'
 import { clientGroupStats, mergeClientChannels, type ClientChannelRow } from '@/utils/clientChannels'
 import type { Channel, ClientParsePolicy, GroupStat } from '@/api/types'
 import { toErrorMessage } from '@/api/errors'
 import { confirmDanger, toast } from '@/utils/feedback'
 import { useNarrowScreen } from '@/composables/useNarrow'
 import { canWrite } from '@/session'
+
+// ---------- 台标批量缓存 ----------
+// 服务端异步跑：POST 起任务，GET 轮询到 running=false。
+// 不能同步等：几百张图，每张最多 15 秒。
+const logoBusy = ref(false)
+const logoStatus = ref<logosApi.LogoCacheStatus | null>(null)
+let logoPoll: number | undefined
+
+async function startLogoCache() {
+  logoBusy.value = true
+  try {
+    await logosApi.startLogoCache()
+    window.clearInterval(logoPoll)
+    logoPoll = window.setInterval(async () => {
+      try {
+        const s = await logosApi.logoCacheStatus()
+        logoStatus.value = s
+        if (s.running) return
+        window.clearInterval(logoPoll)
+        logoBusy.value = false
+        if (s.failed > 0) {
+          toast.warning(`台标缓存完成：本地化 ${s.cached}，失败 ${s.failed}（${s.last_err || '见日志'}）`)
+        } else {
+          toast.success(`台标缓存完成：本地化 ${s.cached} 个，跳过 ${s.skipped} 个`)
+        }
+        void reloadAll()
+      } catch {
+        window.clearInterval(logoPoll)
+        logoBusy.value = false
+      }
+    }, 2000)
+  } catch (e) {
+    logoBusy.value = false
+    toast.error(toErrorMessage(e))
+  }
+}
 
 const groups = ref<GroupStat[]>([])
 const rows = ref<Channel[]>([])
@@ -748,6 +785,18 @@ watch(sourceFilter, () => {
           <template #icon><Icon name="refresh" :size="15" /></template>
           刷新
         </NButton>
+        <NButton
+          size="small"
+          :loading="logoBusy"
+          :disabled="!canWrite || clientParse || logoBusy"
+          title="把频道里还是外链的台标抓下来存到 NAS，之后不再依赖源站"
+          @click="startLogoCache"
+        >
+          缓存台标
+        </NButton>
+        <NTag v-if="logoBusy && logoStatus" size="small" type="info" :bordered="false">
+          {{ logoStatus.done }}/{{ logoStatus.total }}
+        </NTag>
         <NButton size="small" type="primary" :disabled="!canWrite || clientParse" @click="openCreate">
           <template #icon><Icon name="plus" :size="15" /></template>
           新增频道

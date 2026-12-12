@@ -33,6 +33,7 @@ import (
 	"github.com/litv/litv/server/internal/dlna"
 	"github.com/litv/litv/server/internal/fetch"
 	"github.com/litv/litv/server/internal/logo"
+	"github.com/litv/litv/server/internal/logring"
 	"github.com/litv/litv/server/internal/record"
 	"github.com/litv/litv/server/internal/remote"
 	"github.com/litv/litv/server/internal/remux"
@@ -50,16 +51,20 @@ type API struct {
 	// 而保存设置时直接 `a.cfg = next` 换指针 —— 这是典型的数据竞争：
 	// 管理台点保存的同时任何请求在播，`-race` 会报，而普通测试发现不了。
 	// 改成 atomic.Pointer 后，读侧无锁且总能拿到一份完整快照。
-	cfgPtr       atomic.Pointer[config.Config]
-	st           *store.Store
-	hub          *stream.Hub
-	remote       *remote.Hub
-	ts           *timeshift.Manager
-	rx           *remux.Manager
-	rec          *record.Manager
-	alert        *alert.Notifier
-	dlna         *dlna.Server
-	logos        *logo.Store
+	cfgPtr atomic.Pointer[config.Config]
+	st     *store.Store
+	hub    *stream.Hub
+	remote *remote.Hub
+	ts     *timeshift.Manager
+	rx     *remux.Manager
+	rec    *record.Manager
+	alert  *alert.Notifier
+	dlna   *dlna.Server
+	logos  *logo.Store
+	// logoCache 是「批量缓存台标」的运行状态，只在内存里（见 handlers_logo_batch.go）。
+	logoCache logoCacheState
+	// logRing 是「日志」页读的内存环形缓冲（见 logring 包）。nil 时该页拿到空列表。
+	logRing      *logring.Ring
 	signer       *auth.Signer
 	loginLimiter *auth.LoginLimiter
 	authAudit    *authAuditGate
@@ -213,6 +218,9 @@ func (a *API) SetDLNA(s *dlna.Server) { a.dlna = s }
 
 // SetLogoStore 注入台标存储（同时启用 /logo/{id} 出图）。
 func (a *API) SetLogoStore(s *logo.Store) { a.logos = s }
+
+// SetLogRing 注入内存日志环（启用 GET /api/v1/logs）。
+func (a *API) SetLogRing(r *logring.Ring) { a.logRing = r }
 
 // SetRuntime 注入运行时事实：实际监听端口、解析到的 ffmpeg 路径。
 //
@@ -418,6 +426,13 @@ func (a *API) Handler(viaGateway bool) http.Handler {
 		pr.Put("/api/v1/devices/{id}/config", a.setDeviceConfig)
 
 		// 台标管理：抓外链入库 / 上传自己的图 / 清除
+		// 批量把外链台标抓成本地文件（异步 + 单飞），进度走 GET 同一个端点
+		pr.Post("/api/v1/logos/cache", a.startLogoCache)
+		pr.Get("/api/v1/logos/cache", a.logoCacheProgress)
+		// 台标管理页：按状态筛台标清单，支持只缓存选中的频道。
+		pr.Get("/api/v1/logos", a.listLogoChannels)
+		// 运行日志（内存环，重启即清空）。
+		pr.Get("/api/v1/logs", a.logsSnapshot)
 		pr.Post("/api/v1/channels/{id}/logo", a.uploadLogo)
 		pr.Delete("/api/v1/channels/{id}/logo", a.deleteLogo)
 

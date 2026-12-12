@@ -33,6 +33,10 @@ type Source struct {
 	ChannelCount int   `json:"channel_count"`
 	CreatedAt    int64 `json:"created_at"`
 
+	// RefreshIntervalMin 是自动刷新间隔（分钟），0 = 只手动刷新。
+	// 定时器在 cmd/litvd 里，每分钟查一次「到期的源」。
+	RefreshIntervalMin int `json:"refresh_interval_min"`
+
 	// ParsedCount 是上一次解析拿到的条目数（上游说有多个台）。
 	ParsedCount int `json:"parsed_count"`
 

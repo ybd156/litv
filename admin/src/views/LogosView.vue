@@ -2,12 +2,19 @@
 import { computed, h, onMounted, onUnmounted, ref } from 'vue'
 import {
   NButton,
+  NCard,
   NDataTable,
+  NForm,
+  NFormItem,
   NInput,
+  NInputNumber,
+  NModal,
   NPagination,
+  NPopconfirm,
   NProgress,
   NRadioButton,
   NRadioGroup,
+  NSwitch,
   NTag,
   type DataTableColumns,
 } from 'naive-ui'
@@ -43,6 +50,104 @@ const status = ref<logosApi.LogoCacheStatus | null>(null)
 const busy = ref(false)
 const oneBusy = ref(0)
 let poll: number | undefined
+
+/**
+ * 台标源：和「源」一样的实体——可增删改、可停用、有优先级。
+ *
+ * 为什么不做成配置项：单一来源总有覆盖不到的名字，换库、试新库、
+ * 临时停用某个库都是日常操作。逼人去改 config.yaml 再重启，
+ * 等于这个功能没法用。
+ */
+const sources = ref<logosApi.LogoSource[]>([])
+const srcLoading = ref(false)
+const srcOpen = ref(false)
+const srcSaving = ref(false)
+const srcEditId = ref(0)
+const srcForm = ref<logosApi.LogoSourceInput>({
+  name: '',
+  url_template: 'https://cdn.jsdelivr.net/gh/CCSH/IPTV@main/logo/%s.png',
+  enabled: true,
+  priority: 5,
+})
+
+async function loadSources(): Promise<void> {
+  srcLoading.value = true
+  try {
+    const r = await logosApi.listLogoSources()
+    sources.value = r.items
+  } catch (e) {
+    toast.error(toErrorMessage(e))
+  } finally {
+    srcLoading.value = false
+  }
+}
+
+function openCreate(): void {
+  srcEditId.value = 0
+  srcForm.value = {
+    name: '',
+    url_template: 'https://cdn.jsdelivr.net/gh/CCSH/IPTV@main/logo/%s.png',
+    enabled: true,
+    priority: 5,
+  }
+  srcOpen.value = true
+}
+
+function openEdit(row: logosApi.LogoSource): void {
+  srcEditId.value = row.id
+  srcForm.value = {
+    name: row.name,
+    url_template: row.url_template,
+    enabled: row.enabled,
+    priority: row.priority,
+  }
+  srcOpen.value = true
+}
+
+async function saveSource(): Promise<void> {
+  srcSaving.value = true
+  try {
+    if (srcEditId.value > 0) {
+      await logosApi.updateLogoSource(srcEditId.value, srcForm.value)
+      toast.success('已保存')
+    } else {
+      await logosApi.createLogoSource(srcForm.value)
+      toast.success('已新增台标源')
+    }
+    srcOpen.value = false
+    await loadSources()
+  } catch (e) {
+    toast.error(toErrorMessage(e))
+  } finally {
+    srcSaving.value = false
+  }
+}
+
+async function removeSource(row: logosApi.LogoSource): Promise<void> {
+  try {
+    await logosApi.deleteLogoSource(row.id)
+    toast.success(`已删除「${row.name}」`)
+    await loadSources()
+  } catch (e) {
+    toast.error(toErrorMessage(e))
+  }
+}
+
+/** 列表里直接开关：改完立刻生效，探测时按 enabled 过滤。 */
+async function toggleSource(row: logosApi.LogoSource, on: boolean): Promise<void> {
+  try {
+    await logosApi.updateLogoSource(row.id, {
+      name: row.name,
+      url_template: row.url_template,
+      enabled: on,
+      priority: row.priority,
+    })
+    row.enabled = on
+  } catch (e) {
+    toast.error(toErrorMessage(e))
+    await loadSources()
+  }
+}
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const running = computed(() => status.value?.running === true)
@@ -240,6 +345,54 @@ const columns = computed<DataTableColumns<logosApi.LogoItem>>(() => [
   },
 ])
 
+const srcColumns = computed<DataTableColumns<logosApi.LogoSource>>(() => [
+  { title: '名称', key: 'name', width: 150, ellipsis: { tooltip: true } },
+  {
+    title: '地址模板',
+    key: 'url_template',
+    minWidth: 240,
+    ellipsis: { tooltip: true },
+    // 同样必须内联样式：render 出来的节点不带 scoped 的 data-v
+    render: (row) => h('code', { style: 'font-size:12px;color:#8fa3b0' }, row.url_template),
+  },
+  { title: '优先级', key: 'priority', width: 80 },
+  { title: '命中', key: 'hit_count', width: 70 },
+  {
+    title: '启用',
+    key: 'enabled',
+    width: 70,
+    render: (row) =>
+      h(NSwitch, {
+        size: 'small',
+        value: row.enabled,
+        disabled: !canWrite,
+        'onUpdate:value': (v: boolean) => void toggleSource(row, v),
+      }),
+  },
+  {
+    title: '操作',
+    key: 'ops',
+    width: 130,
+    render: (row) =>
+      h('div', { style: 'display:flex;gap:6px' }, [
+        h(
+          NButton,
+          { size: 'tiny', secondary: true, disabled: !canWrite, onClick: () => openEdit(row) },
+          { default: () => '编辑' },
+        ),
+        h(
+          NPopconfirm,
+          { onPositiveClick: () => void removeSource(row) },
+          {
+            trigger: () =>
+              h(NButton, { size: 'tiny', quaternary: true, disabled: !canWrite }, { default: () => '删除' }),
+            default: () => `删除「${row.name}」？已补上的台标不受影响。`,
+          },
+        ),
+      ]),
+  },
+])
+
 function onPage(p: number): void {
   page.value = p
   void load()
@@ -252,6 +405,7 @@ function onFilter(v: string | number): void {
 
 onMounted(() => {
   void load()
+  void loadSources()
   void logosApi
     .logoCacheStatus()
     .then((s) => {
@@ -277,6 +431,26 @@ onUnmounted(() => window.clearInterval(poll))
         </NButton>
       </template>
     </PageHeader>
+
+    <NCard size="small" :bordered="false">
+      <template #header>
+        <span class="cardTitle">台标源</span>
+      </template>
+      <template #header-extra>
+        <NButton size="tiny" type="primary" :disabled="!canWrite" @click="openCreate">新增</NButton>
+      </template>
+      <div class="srcHint">
+        按优先级从高到低依次探测，命中即停。模板里的 <code>%s</code> 会换成频道名（URL 编码）；不用的库停用即可，不必删。
+      </div>
+      <NDataTable
+        :columns="srcColumns"
+        :data="sources"
+        :loading="srcLoading"
+        :row-key="(r: logosApi.LogoSource) => r.id"
+        :bordered="false"
+        size="small"
+      />
+    </NCard>
 
     <div class="toolbar">
       <NRadioGroup :value="filter" size="small" @update:value="onFilter">
@@ -361,6 +535,42 @@ onUnmounted(() => window.clearInterval(poll))
         @update:page="onPage"
       />
     </div>
+
+    <NModal
+      v-model:show="srcOpen"
+      preset="card"
+      style="width: 560px"
+      :title="srcEditId > 0 ? '编辑台标源' : '新增台标源'"
+    >
+      <NForm label-placement="top" size="small">
+        <NFormItem label="名称">
+          <NInput v-model:value="srcForm.name" placeholder="比如 CCSH 通用" />
+        </NFormItem>
+        <NFormItem label="地址模板（%s 是频道名的位置）">
+          <NInput v-model:value="srcForm.url_template" placeholder="https://.../%s.png" />
+        </NFormItem>
+        <NFormItem label="优先级（0~100，越大越先试）">
+          <NInputNumber
+            :value="srcForm.priority"
+            :min="0"
+            :max="100"
+            style="width: 160px"
+            @update:value="(v: number | null) => (srcForm.priority = v ?? 0)"
+          />
+        </NFormItem>
+        <NFormItem label="启用">
+          <NSwitch v-model:value="srcForm.enabled" />
+        </NFormItem>
+      </NForm>
+      <template #footer>
+        <div style="display: flex; justify-content: flex-end; gap: 8px">
+          <NButton size="small" @click="srcOpen = false">取消</NButton>
+          <NButton size="small" type="primary" :loading="srcSaving" :disabled="!canWrite" @click="saveSource">
+            保存
+          </NButton>
+        </div>
+      </template>
+    </NModal>
   </div>
 </template>
 
@@ -397,5 +607,19 @@ onUnmounted(() => window.clearInterval(poll))
 }
 .muted {
   color: #6f8593;
+}
+.cardTitle {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.srcHint {
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  color: #8fa3b0;
+}
+.srcHint code {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.06);
 }
 </style>

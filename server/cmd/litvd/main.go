@@ -486,11 +486,10 @@ func main() {
 
 	// 源自动刷新：每个源自己的 refresh_interval_min（0 = 只手动）。
 	// 与 EPG 定时是两件事：这里刷的是**源清单**（频道/线路），不是节目单。
+	// 台标自动补全挂在同一个循环里（logo.auto_refresh），不另起 goroutine。
+	// 首次启动把内置台标库写成「台标源」记录，之后由界面管理。
+	a.SeedLogoSources(ctx)
 	a.StartSourceAutoRefresh(ctx)
-
-	// 台标自动补全：每天一次，只给空台标去公共库按名探测。
-	// 关掉它改 config.yaml 的 logo.auto_refresh，或者把 library_urls 清空。
-	a.StartLogoAutoRefresh(ctx)
 
 	// 通知 cmd/main：服务已就绪（它靠这个判断 start 是否成功）
 	slog.Info("LITV 启动完成", "version", version, "port", cfg.Server.Port)

@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -40,23 +39,20 @@ const (
 	logoLibraryMaxPerRun = 600
 )
 
-// logoLibraryURLs 返回当前生效的台标库列表：配置优先，空则用内置。
-func (a *API) logoLibraryURLs() []string {
-	if urls := a.conf().Logo.LibraryURLs; len(urls) > 0 {
-		return urls
-	}
-	return defaultLogoLibraryURLs
-}
-
-// probeLibraryLogo 按配置顺序探测各公共库，返回第一个命中的完整地址。
-func (a *API) probeLibraryLogo(ctx context.Context, name string) string {
+// probeLibraryLogo 按优先级顺序探测各台标源，返回第一个命中的完整地址。
+//
+// srcs 由调用方在循环外取一次：一个源里几百个台，每个台都查一次表
+// 没必要，而且补全期间改了台标源也不该中途换顺序。
+func (a *API) probeLibraryLogo(ctx context.Context, srcs []store.LogoSource, name string) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return ""
 	}
 	esc := url.PathEscape(name)
-	for _, tpl := range a.logoLibraryURLs() {
-		if u := a.probeLogoURL(ctx, fmt.Sprintf(tpl, esc)); u != "" {
+	for _, src := range srcs {
+		u := strings.ReplaceAll(src.URLTemplate, "%s", esc)
+		if a.probeLogoURL(ctx, u) != "" {
+			a.st.BumpLogoSourceHit(ctx, src.ID)
 			return u
 		}
 	}
@@ -102,6 +98,15 @@ func (a *API) backfillFromLibrary(ctx context.Context, sourceID int64) int {
 		return 0
 	}
 
+	srcs, err := a.st.LogoSourcesEnabled(ctx)
+	if err != nil {
+		slog.Warn("台标库补全：取台标源失败", "err", err)
+		return 0
+	}
+	if len(srcs) == 0 {
+		return 0
+	}
+
 	todo := make([]store.LogoItem, 0, len(items))
 	for _, it := range items {
 		if sourceID > 0 && it.SourceID != sourceID {
@@ -127,7 +132,7 @@ func (a *API) backfillFromLibrary(ctx context.Context, sourceID int64) int {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			u := a.probeLibraryLogo(ctx, it.Name)
+			u := a.probeLibraryLogo(ctx, srcs, it.Name)
 			if u == "" {
 				return
 			}

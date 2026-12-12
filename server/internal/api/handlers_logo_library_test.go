@@ -33,19 +33,35 @@ func TestProbeLibraryLogoAcceptsImageOnly(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	old := a.conf().Logo.LibraryURLs
-	a.conf().Logo.LibraryURLs = []string{srv.URL + "/%s.png"}
-	t.Cleanup(func() { a.conf().Logo.LibraryURLs = old })
-
 	ctx := context.Background()
-	if got := a.probeLibraryLogo(ctx, "ok"); !strings.HasSuffix(got, "/ok.png") {
+	id, err := a.st.CreateLogoSource(ctx, store.LogoSource{
+		Name: "测试库", URLTemplate: srv.URL + "/%s.png", Enabled: true, Priority: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcs, err := a.st.LogoSourcesEnabled(ctx)
+	if err != nil || len(srcs) != 1 {
+		t.Fatalf("应有 1 个启用的台标源，实际 %d（err=%v）", len(srcs), err)
+	}
+
+	if got := a.probeLibraryLogo(ctx, srcs, "ok"); !strings.HasSuffix(got, "/ok.png") {
 		t.Errorf("image/png 应该命中，实际 %q", got)
 	}
-	if got := a.probeLibraryLogo(ctx, "html"); got != "" {
+	if got := a.probeLibraryLogo(ctx, srcs, "html"); got != "" {
 		t.Errorf("text/html 不该命中，实际 %q", got)
 	}
-	if got := a.probeLibraryLogo(ctx, "missing"); got != "" {
+	if got := a.probeLibraryLogo(ctx, srcs, "missing"); got != "" {
 		t.Errorf("404 不该命中，实际 %q", got)
+	}
+
+	// 命中过的库要记一笔，界面靠它判断这个库有没有用
+	got, err := a.st.GetLogoSource(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.HitCount != 1 {
+		t.Errorf("hit_count=%d，期望 1", got.HitCount)
 	}
 }
 
@@ -66,9 +82,11 @@ func TestBackfillFromLibraryFillsEmptyOnly(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	old := a.conf().Logo.LibraryURLs
-	a.conf().Logo.LibraryURLs = []string{srv.URL + "/%s.png"}
-	t.Cleanup(func() { a.conf().Logo.LibraryURLs = old })
+	if _, err := a.st.CreateLogoSource(ctx, store.LogoSource{
+		Name: "测试库", URLTemplate: srv.URL + "/%s.png", Enabled: true, Priority: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	mk := func(name, logoURL string) int64 {
 		t.Helper()
@@ -102,7 +120,7 @@ func TestBackfillFromLibraryFillsEmptyOnly(t *testing.T) {
 	}
 }
 
-// 多个库按顺序试：第一个库里没有、第二个库里有，要能命中第二个。
+// 多个台标源按优先级试：第一个库里没有、第二个库里有，要能命中第二个。
 //
 // 这是「台标源可配多个」的核心行为——单一来源总会有覆盖不到的名字。
 func TestProbeLibraryLogoFallsThroughToNextLibrary(t *testing.T) {
@@ -118,30 +136,55 @@ func TestProbeLibraryLogoFallsThroughToNextLibrary(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	old := a.conf().Logo.LibraryURLs
-	a.conf().Logo.LibraryURLs = []string{srv.URL + "/one/%s.png", srv.URL + "/two/%s.png"}
-	t.Cleanup(func() { a.conf().Logo.LibraryURLs = old })
+	ctx := context.Background()
+	if _, err := a.st.CreateLogoSource(ctx, store.LogoSource{
+		Name: "备用库", URLTemplate: srv.URL + "/one/%s.png", Enabled: true, Priority: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.st.CreateLogoSource(ctx, store.LogoSource{
+		Name: "主库", URLTemplate: srv.URL + "/two/%s.png", Enabled: true, Priority: 9,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srcs, _ := a.st.LogoSourcesEnabled(ctx)
 
-	got := a.probeLibraryLogo(context.Background(), "CCTV1")
+	got := a.probeLibraryLogo(ctx, srcs, "CCTV1")
 	want := srv.URL + "/two/" + url.PathEscape("CCTV1") + ".png"
 	if got != want {
-		t.Errorf("应回落到第二个库 %q，实际 %q", want, got)
+		t.Errorf("应按优先级命中主库 %q，实际 %q", want, got)
 	}
 }
 
-// 配置里把 library_urls 清空时不能什么都不探，要回落到内置列表。
-func TestLogoLibraryURLsFallsBackToBuiltin(t *testing.T) {
+// TestSeedLogoSourcesOnlyWhenEmpty 锁住种子的两个边界：
+// 空表时写入内置库；已有数据时一个字都不动（用户删光了不该被复活）。
+func TestSeedLogoSourcesOnlyWhenEmpty(t *testing.T) {
 	a, _ := newTestAPI(t)
+	ctx := context.Background()
 
 	old := a.conf().Logo.LibraryURLs
-	a.conf().Logo.LibraryURLs = nil
+	a.conf().Logo.LibraryURLs = nil // 走内置
 	t.Cleanup(func() { a.conf().Logo.LibraryURLs = old })
 
-	got := a.logoLibraryURLs()
-	if len(got) == 0 {
-		t.Fatal("配置为空时应回落到内置列表")
+	a.SeedLogoSources(ctx)
+	items, err := a.st.ListLogoSources(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(got[0], "CCSH/IPTV") {
-		t.Errorf("内置首选应是 CCSH/IPTV，实际 %q", got[0])
+	if len(items) != len(defaultLogoLibraryURLs) {
+		t.Fatalf("应种入 %d 条，实际 %d", len(defaultLogoLibraryURLs), len(items))
+	}
+	if !strings.Contains(items[0].URLTemplate, "CCSH/IPTV") {
+		t.Errorf("首条应是 CCSH 库，实际 %q", items[0].URLTemplate)
+	}
+	if items[0].Priority <= items[len(items)-1].Priority {
+		t.Error("种子优先级应递减")
+	}
+
+	// 再跑一次：不该翻倍
+	a.SeedLogoSources(ctx)
+	items2, _ := a.st.ListLogoSources(ctx)
+	if len(items2) != len(items) {
+		t.Fatalf("重复 Seed 不该新增，实际 %d -> %d", len(items), len(items2))
 	}
 }

@@ -63,6 +63,8 @@ type API struct {
 	logos  *logo.Store
 	// logoCache 是「批量缓存台标」的运行状态，只在内存里（见 handlers_logo_batch.go）。
 	logoCache logoCacheState
+	// logoBackfillAt 是上一次自动补全台标的时间，只在自动刷新循环的 goroutine 里读写。
+	logoBackfillAt time.Time
 	// logRing 是「日志」页读的内存环形缓冲（见 logring 包）。nil 时该页拿到空列表。
 	logRing      *logring.Ring
 	signer       *auth.Signer
@@ -431,7 +433,12 @@ func (a *API) Handler(viaGateway bool) http.Handler {
 		pr.Get("/api/v1/logos/cache", a.logoCacheProgress)
 		pr.Post("/api/v1/logos/backfill", a.backfillLogos)
 		// 台标管理页：按状态筛台标清单，支持只缓存选中的频道。
-		pr.Get("/api/v1/logos", a.listLogoChannels)
+		// 台标源：和直播源一样的 CRUD，产物是「名字 → 图片地址」的模板。
+	pr.Get("/api/v1/logo-sources", a.listLogoSources)
+	pr.Post("/api/v1/logo-sources", a.createLogoSource)
+	pr.Put("/api/v1/logo-sources/{id}", a.updateLogoSource)
+	pr.Delete("/api/v1/logo-sources/{id}", a.deleteLogoSource)
+	pr.Get("/api/v1/logos", a.listLogoChannels)
 		// 运行日志（内存环，重启即清空）。
 		pr.Get("/api/v1/logs", a.logsSnapshot)
 		pr.Post("/api/v1/channels/{id}/logo", a.uploadLogo)

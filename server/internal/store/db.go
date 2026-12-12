@@ -392,6 +392,24 @@ func (s *Store) migrate(ctx context.Context) error {
 		slog.Warn("回填 proxy_mode 失败（可忽略）", "err", err)
 	}
 
+	// 台标源：和直播源一样是可增删改的实体，只是产物是「台标」而不是「频道」。
+	//
+	// 单独在这里建表而不是塞进 schema：schema 是一整段批量脚本，
+	// 而这张表需要在建完之后做种子（见 api.SeedLogoSources），
+	// 放一起会让 schema 的职责变混。
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS logo_sources (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		url_template TEXT NOT NULL,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		priority INTEGER NOT NULL DEFAULT 0,
+		last_used_at INTEGER NOT NULL DEFAULT 0,
+		hit_count INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL
+	)`); err != nil {
+		slog.Warn("建 logo_sources 表失败（可忽略）", "err", err)
+	}
+
 	if err := s.migrateAdminSessions(ctx); err != nil {
 		return fmt.Errorf("管理员会话迁移失败: %w", err)
 	}

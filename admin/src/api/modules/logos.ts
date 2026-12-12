@@ -104,3 +104,44 @@ export function backfillLogos(opts?: {
     { silent: true },
   )
 }
+
+/**
+ * 一个台标源：把频道名套进 url_template 就能取到台标图。
+ *
+ * 和「源」一样是可增删改的实体，只是产物是台标而不是频道清单。
+ */
+export interface LogoSource {
+  id: number
+  name: string
+  /** 模板，%s 处填 percent-encode 后的频道名 */
+  url_template: string
+  enabled: boolean
+  /** 越大越先试，命中即停 */
+  priority: number
+  last_used_at: number
+  hit_count: number
+  created_at: number
+}
+
+export interface LogoSourceInput {
+  name: string
+  url_template: string
+  enabled: boolean
+  priority: number
+}
+
+export function listLogoSources(): Promise<{ items: LogoSource[]; total: number }> {
+  return http.get<{ items: LogoSource[]; total: number }>('logo-sources', undefined, { silent: true })
+}
+
+export function createLogoSource(body: LogoSourceInput): Promise<{ id: number }> {
+  return http.post<{ id: number }>('logo-sources', body)
+}
+
+export function updateLogoSource(id: number, body: LogoSourceInput): Promise<{ id: number }> {
+  return http.put<{ id: number }>(`logo-sources/${id}`, body)
+}
+
+export function deleteLogoSource(id: number): Promise<{ id: number }> {
+  return http.del<{ id: number }>(`logo-sources/${id}`)
+}

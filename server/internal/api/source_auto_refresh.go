@@ -15,6 +15,10 @@ const (
 	// 间隔本身以分钟计，再细没有意义；而一次源刷新要几十秒到几分钟，
 	// 更快的节奏也追不上。
 	sourceAutoRefreshTick = time.Minute
+
+	// logoBackfillEvery 两次台标自动补全的最小间隔。
+	// 比 24 小时短一点，避免 tick 相位漂移把它拖成「每两天一次」。
+	logoBackfillEvery = 23 * time.Hour
 )
 
 // StartSourceAutoRefresh 启动源自动刷新循环。
@@ -55,7 +59,28 @@ func (a *API) StartSourceAutoRefresh(ctx context.Context) {
 					// 一轮只起一个：写槽只有一个，其余下一分钟再说
 					break
 				}
+				// 台标补全挂在同一个循环上，不另起 goroutine：
+				// 两者都吃网络和写槽，分开跑会在同一分钟一起开抢。
+				a.maybeBackfillLogos(ctx)
 			}
 		}
 	}()
+}
+
+// maybeBackfillLogos 由上面的循环每分钟调一次，到期才真正跑。
+//
+// 只给空台标去公共库按名探测（SetChannelLogoIfEmpty），
+// 手动上传或缓存过的不会被覆盖；一轮最多探 logoLibraryMaxPerRun 个。
+func (a *API) maybeBackfillLogos(ctx context.Context) {
+	if !a.conf().Logo.AutoRefresh {
+		return
+	}
+	now := time.Now()
+	if !a.logoBackfillAt.IsZero() && now.Sub(a.logoBackfillAt) < logoBackfillEvery {
+		return
+	}
+	a.logoBackfillAt = now
+	if filled := a.backfillFromLibrary(ctx, 0); filled > 0 {
+		slog.Info("台标自动补全完成", "filled", filled)
+	}
 }

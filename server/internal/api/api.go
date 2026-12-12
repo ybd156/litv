@@ -432,13 +432,13 @@ func (a *API) Handler(viaGateway bool) http.Handler {
 		pr.Post("/api/v1/logos/cache", a.startLogoCache)
 		pr.Get("/api/v1/logos/cache", a.logoCacheProgress)
 		pr.Post("/api/v1/logos/backfill", a.backfillLogos)
-		// 台标管理页：按状态筛台标清单，支持只缓存选中的频道。
 		// 台标源：和直播源一样的 CRUD，产物是「名字 → 图片地址」的模板。
-	pr.Get("/api/v1/logo-sources", a.listLogoSources)
-	pr.Post("/api/v1/logo-sources", a.createLogoSource)
-	pr.Put("/api/v1/logo-sources/{id}", a.updateLogoSource)
-	pr.Delete("/api/v1/logo-sources/{id}", a.deleteLogoSource)
-	pr.Get("/api/v1/logos", a.listLogoChannels)
+		pr.Get("/api/v1/logo-sources", a.listLogoSources)
+		pr.Post("/api/v1/logo-sources", a.createLogoSource)
+		pr.Put("/api/v1/logo-sources/{id}", a.updateLogoSource)
+		pr.Delete("/api/v1/logo-sources/{id}", a.deleteLogoSource)
+		// 台标管理页：按状态筛台标清单，支持只缓存选中的频道。
+		pr.Get("/api/v1/logos", a.listLogoChannels)
 		// 运行日志（内存环，重启即清空）。
 		pr.Get("/api/v1/logs", a.logsSnapshot)
 		pr.Post("/api/v1/channels/{id}/logo", a.uploadLogo)

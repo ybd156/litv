@@ -230,14 +230,60 @@ final class ChannelStore {
 
     /// 缓存里的 id 是按哪套算法算出来的。算法一变就不认旧缓存，
     /// 否则会拿到一批永远对不上号的 id。
-    /// 2 → 稳定 id；3 → 频道 headers 加入源级 UA/Referer 兜底。
-    static let cacheAlgo = 3
+    /// 2 → 稳定 id；3 → 频道 headers 加入源级 UA/Referer 兜底；
+    /// 4 → 支持 TXT 源（`分组,#genre#` + `频道名,地址`）。
+    ///
+    /// 4 必须带上：旧缓存是按"M3U only"的解析器写的，TXT 源在里面一条频道
+    /// 都没有；算法号不变就会一直命中那份空表，升级了也看不到台。
+    static let cacheAlgo = 4
 
     static func merge(text: String, into merged: inout [String: Channel],
                       urlById: inout [Int64: String],
                       headersById: inout [Int64: [String: String]],
                       defaultUA: String = "",
                       defaultReferer: String = "") {
+        // ★ 先判格式，再分流。
+        //
+        // 以前这里只有 M3U 一条路：不是 `#EXTINF` 开头的地址行一律被
+        // `if !pending { continue }` 丢掉。于是 TXT 源（国内 IPTV 的主流
+        // 形态：`分组,#genre#` + `频道名,地址`）整份被跳过 —— 一条频道都
+        // 构造不出来，用户看到的就是「这个源没识别出来」。
+        //
+        // 判据逐条对齐 edge/scripts/build.mjs 的 detectFormat 与
+        // server/internal/parse 的 Detect：名字必须与 D1 里 channels.name
+        // 一致，否则按名字下发的屏蔽清单（policy.channels_hidden）会全部失效。
+        if detectFormat(text) == "txt" {
+            mergeTXT(text, into: &merged, urlById: &urlById, headersById: &headersById,
+                     defaultUA: defaultUA, defaultReferer: defaultReferer)
+            return
+        }
+        mergeM3U(text, into: &merged, urlById: &urlById, headersById: &headersById,
+                 defaultUA: defaultUA, defaultReferer: defaultReferer)
+    }
+
+    /// 格式嗅探：与 build.mjs 的 detectFormat、server 的 parse.Detect 同一套判据。
+    static func detectFormat(_ text: String) -> String {
+        var t = text
+        if t.hasPrefix("\u{FEFF}") { t.removeFirst() }
+        t = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "empty" }
+        guard let first = t.first else { return "empty" }
+        if first == "{" || first == "[" { return "json" }
+        if first == "<" { return "html" }
+        let head = String(t.prefix(512))
+        if head.contains("#EXTM3U") || head.contains("#EXTINF") { return "m3u" }
+        if head.contains("#genre#") { return "txt" }
+        for line in head.components(separatedBy: .newlines)
+        where line.contains(",") && line.contains("://") {
+            return "txt"
+        }
+        return "unknown"
+    }
+
+    static func mergeM3U(_ text: String, into merged: inout [String: Channel],
+                         urlById: inout [Int64: String],
+                         headersById: inout [Int64: [String: String]],
+                         defaultUA: String, defaultReferer: String) {
         var name = "", tvgId = "", logo = "", group = "", ua = "", referer = ""
         var pending = false
 
@@ -273,27 +319,106 @@ final class ChannelStore {
             if line.hasPrefix("#") { continue }
             if !pending { continue }
 
-            let key = tvgId.isEmpty ? "name:" + normalizeName(name) : "id:" + tvgId
-            let id = Self.stableId(key)
-            if merged[key] == nil {
-                var ch = Channel(id: id, number: merged.count + 1, name: name,
-                                 group: group.isEmpty ? "未分组" : group,
-                                 logo: logo, tvgId: tvgId, epgId: tvgId, enabled: true)
-                ch.number = merged.count + 1
-                merged[key] = ch
-                urlById[id] = line
-                var h: [String: String] = [:]
-                // 频道自己没写 #EXTVLCOPT 时，用**源级别**的 UA/Referer 兜底。
-                // 服务端 build 也是这么做的（把源 UA 继承给每条 stream）——
-                // 少了这一步，同一条流在 edge 能播、在客户端却是「默认 UA」播不了。
-                let effUA = ua.isEmpty ? defaultUA : ua
-                let effRef = referer.isEmpty ? defaultReferer : referer
-                if !effUA.isEmpty { h["User-Agent"] = effUA }
-                if !effRef.isEmpty { h["Referer"] = effRef }
-                if !h.isEmpty { headersById[id] = h }
-            }
+            putChannel(name: name, tvgId: tvgId, logo: logo, group: group,
+                       url: line, ua: ua, referer: referer,
+                       defaultUA: defaultUA, defaultReferer: defaultReferer,
+                       merged: &merged, urlById: &urlById, headersById: &headersById)
             pending = false
         }
+    }
+
+    /// TXT 源：`分组,#genre#` 切组，`频道名,地址` 一条频道。
+    ///
+    /// 与 build.mjs 的 parseTXT 严格一致（不做 `$` 后缀剥离、不做额外过滤）——
+    /// 服务端的 channels.name 就是那套规则算出来的，这里多改一处就会让
+    /// 按名字下发的屏蔽/改名对不上。
+    static func mergeTXT(_ text: String, into merged: inout [String: Channel],
+                         urlById: inout [Int64: String],
+                         headersById: inout [Int64: [String: String]],
+                         defaultUA: String, defaultReferer: String) {
+        var group = "未分组"
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+
+            if line.contains("#genre#") {
+                let head = line.split(separator: ",", maxSplits: 1,
+                                      omittingEmptySubsequences: false)[0]
+                let g = String(head)
+                    .replacingOccurrences(of: "#genre#", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+                if !g.isEmpty { group = g }
+                continue
+            }
+
+            let (name, url) = splitNameURL(line)
+            if url.isEmpty || !looksLikeURL(url) { continue }
+
+            putChannel(name: name, tvgId: "", logo: "", group: group,
+                       url: url, ua: "", referer: "",
+                       defaultUA: defaultUA, defaultReferer: defaultReferer,
+                       merged: &merged, urlById: &urlById, headersById: &headersById)
+        }
+    }
+
+    /// 与 parse.go / build.mjs 同一份协议白名单。
+    static let urlProtocols = [
+        "http://", "https://", "rtsp://", "rtmp://", "rtp://", "udp://",
+        "rtp2://", "p3p://", "p2p://", "mitv://", "igmp://", "file://",
+    ]
+
+    static func looksLikeURL(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespaces).lowercased()
+        return urlProtocols.contains { t.hasPrefix($0) }
+    }
+
+    /// 把 `名字,地址` 拆开：从右往左找第一个后面紧跟协议头的逗号
+    /// （频道名里可能带逗号，地址也可能是 `rtp://239.1.1.1:5002` 这种）。
+    static func splitNameURL(_ line: String) -> (String, String) {
+        var idx = line.endIndex
+        while idx > line.startIndex {
+            idx = line.index(before: idx)
+            guard line[idx] == "," else { continue }
+            let rest = String(line[line.index(after: idx)...])
+                .trimmingCharacters(in: .whitespaces)
+            if looksLikeURL(rest) {
+                let name = String(line[..<idx]).trimmingCharacters(in: .whitespaces)
+                return (name, rest)
+            }
+        }
+        guard let comma = line.firstIndex(of: ",") else { return ("", "") }
+        let name = String(line[..<comma]).trimmingCharacters(in: .whitespaces)
+        let url = String(line[line.index(after: comma)...])
+            .trimmingCharacters(in: .whitespaces)
+        return (name, url)
+    }
+
+    /// 构造/合并一条频道（M3U 与 TXT 共用，保证两边的键与 headers 规则一致）。
+    private static func putChannel(name: String, tvgId: String, logo: String, group: String,
+                                   url: String, ua: String, referer: String,
+                                   defaultUA: String, defaultReferer: String,
+                                   merged: inout [String: Channel],
+                                   urlById: inout [Int64: String],
+                                   headersById: inout [Int64: [String: String]]) {
+        let key = tvgId.isEmpty ? "name:" + normalizeName(name) : "id:" + tvgId
+        let id = Self.stableId(key)
+        if merged[key] != nil { return }
+
+        var ch = Channel(id: id, number: merged.count + 1, name: name,
+                         group: group.isEmpty ? "未分组" : group,
+                         logo: logo, tvgId: tvgId, epgId: tvgId, enabled: true)
+        ch.number = merged.count + 1
+        merged[key] = ch
+        urlById[id] = url
+        var h: [String: String] = [:]
+        // 频道自己没写 #EXTVLCOPT 时，用**源级别**的 UA/Referer 兜底。
+        // 服务端 build 也是这么做的（把源 UA 继承给每条 stream）——
+        // 少了这一步，同一条流在 edge 能播、在客户端却是「默认 UA」播不了。
+        let effUA = ua.isEmpty ? defaultUA : ua
+        let effRef = referer.isEmpty ? defaultReferer : referer
+        if !effUA.isEmpty { h["User-Agent"] = effUA }
+        if !effRef.isEmpty { h["Referer"] = effRef }
+        if !h.isEmpty { headersById[id] = h }
     }
 
     private static func splitExtinf(_ line: String) -> (String, String) {

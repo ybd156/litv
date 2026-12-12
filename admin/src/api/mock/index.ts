@@ -178,7 +178,7 @@ const routes: Route[] = [
       const item: Source = {
         id: nextId(),
         name: body.name,
-        type: body.type ?? 'm3u',
+    type: body.type ?? 'auto',
         url: body.url,
         enabled: body.enabled ?? true,
         // 三件套齐全：status / last_error / error（与真服务端视图对齐）
@@ -187,6 +187,10 @@ const routes: Route[] = [
         last_error: null,
         error: null,
         channel_count: 0,
+        // 源级播放链路：与真服务端字段对齐。proxy_mode 是权威值，
+        // proxy_enabled 只是它的 handshake 兼容视图。
+        proxy_mode: body.proxy_mode ?? (body.proxy_enabled ? 'handshake' : 'off'),
+        proxy_enabled: (body.proxy_mode ?? (body.proxy_enabled ? 'handshake' : 'off')) === 'handshake',
       }
       db.sources.unshift(item)
       // ★ 真服务端只回 {id}（createSource → ok(w, {"id": id})）。

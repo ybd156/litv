@@ -477,9 +477,10 @@ class PlayerManager(
         callback?.onStall(frozenMs.toInt())
         if (stallRecovered >= 2 && directMode) {
             // 同一个台连续卡两次，多半是这条直连线路有问题。
-            // 交给上层改走服务端中转（和「直连首个内核失败」走同一条路）。
-            Log.w(TAG, "连续卡死，改走服务端中转")
-            com.litv.tv.data.PlayLog.w(TAG, "连续卡死，改走服务端中转")
+            // 交给上层：先换这个台的下一条线路，都没得换才改走中转
+            // （和「直连首个内核失败」走同一条路）。
+            Log.w(TAG, "连续卡死，交给上层换线路")
+            com.litv.tv.data.PlayLog.w(TAG, "连续卡死，交给上层换线路")
             directMode = false
             onDirectFailed?.invoke("反复卡死")
             return
@@ -798,12 +799,26 @@ class PlayerManager(
         // 所以上面 prepared && firstFrame 这个条件它们永远满足不了，预算一到就误报。
         // 实测症状：屏幕显示「起播超时」，但电视画面在正常播放。
         // 内核自己说在播就说明已经起来了，不报超时、也不再停它。
-        if (runCatching { current?.isPlaying() == true }.getOrDefault(false)) {
+        // 「内核说在播」不等于「画面出来了」。2026-12-12 真机复现：
+        // VLC 连续 50 秒 isPlaying=true、displayedPictures 恒 0，预算一到就
+        // 报「按成功处理」，于是上层既不换内核也不换线路，用户对着一块黑屏。
+        // 唯一跨内核同尺度的信号是已显示帧数：-1 表示该内核不提供（mpv 常见），
+        // 此时只能信 isPlaying；明确为 0 说明这条线路读不出画面，按失败处理，
+        // 让上层去换线路。判定规则见 [BudgetVerdict]（有单测锁定）。
+        val playing = runCatching { current?.isPlaying() == true }.getOrDefault(false)
+        val frames = runCatching { current?.stats()?.displayedFrames }.getOrNull()
+            ?: BudgetVerdict.FRAMES_UNKNOWN
+        if (BudgetVerdict.isSuccess(playing, frames)) {
             budgetExpired = true
             removeStartTimers()
-            Log.i(TAG, "起播预算到期，但内核已在播放，按成功处理")
-            com.litv.tv.data.PlayLog.w(TAG, "起播预算到期，但内核已在播放，按成功处理")
+            Log.i(TAG, "起播预算到期，内核在播（帧数=$frames），按成功处理")
+            com.litv.tv.data.PlayLog.w(TAG, "起播预算到期，内核在播（帧数=$frames），按成功处理")
             return@Runnable
+        }
+        if (playing) {
+            failLog += "${currentKind?.key ?: "?"}: 到预算仍 0 帧"
+            Log.w(TAG, "起播预算到期，内核声称在播但已显示 0 帧，按失败处理")
+            com.litv.tv.data.PlayLog.w(TAG, "起播预算到期，内核在播但 0 帧，交给上层换线路")
         }
         // 置终态：之后内核再报 Prepared/Playing/首帧 都不再改变状态
         budgetExpired = true
@@ -1023,12 +1038,15 @@ class PlayerManager(
      * 本次播放是否用的直连。
      *
      * 直连失败几乎都是网络问题（源站在这个网络里不可达），
-     * 换内核不可能修好——所以第一个内核失败就立刻通知上层改走中转，
+     * 换内核不可能修好——所以第一个内核失败就立刻通知上层，
      * 不要傻等 exo 超时 + vlc + mpv 轮一圈（那要 20 秒）。
+     *
+     * 上层收到后**先换这个台的下一条线路**，一条都没得换才改走中转
+     * （见 PlayerActivity.handleDirectFailure）。
      */
     var directMode: Boolean = false
 
-    /** 直连第一个内核就失败时回调，上层据此改用中转重播 */
+    /** 直连第一个内核就失败时回调；上层先换线路，无线路可换再改走中转 */
     var onDirectFailed: ((String) -> Unit)? = null
 
     /** 把各内核的失败原因拼成一句话（过长时截断，电视上放不下）。 */
@@ -1552,8 +1570,11 @@ class PlayerManager(
         // 但「有数据无画面」是解码/渲染问题，换内核本来可能就好了；
         // 「BEHIND_LIVE_WINDOW」是播放器状态问题，seek 回去就能继续。
         // 把它们当成网络失败，等于把"能救回来的"直接判死。
+        //
+        // 网络层失败就交给上层：它会先换这个台的下一条线路（可能换到不同 CDN / 协议），
+        // 线路都试完才改走中转。
         if (directMode && chainIndex == 0 && isNetworkFailure(reason)) {
-            Log.w(TAG, "直连首个内核失败（网络层：$reason），跳过其余内核")
+            Log.w(TAG, "直连首个内核失败（网络层：$reason），跳过其余内核，交给上层换线路")
             com.litv.tv.data.PlayLog.w(TAG, "直连首个内核失败（网络层：$reason），跳过其余内核")
             directMode = false
             onDirectFailed?.invoke(reason)

@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -85,16 +86,43 @@ func (a *API) tvPlay(w http.ResponseWriter, r *http.Request) {
 	// 且 UA/Referer 校验得客户端自己带（所以这里把头一起给出去）。
 	// 只在客户端明确要（direct=1）且服务端允许时才走这条路。
 	wantDirect := strings.EqualFold(r.URL.Query().Get("direct"), "1")
-	if wantDirect && a.conf().Stream.DirectEnabled && kind != "remux" {
+	// 源级模式：full 表示这个源必须全中转，客户端再怎么要 direct 都不给。
+	// 这一层判断放在最前面，后面 direct 分支里才谈"要不要把首地址换成 /px/"。
+	srcMode := store.ProxyModeOff
+	if ch.SourceID > 0 {
+		if src, serr := a.st.GetSource(r.Context(), ch.SourceID); serr == nil {
+			srcMode = src.ProxyMode
+		}
+	}
+	if wantDirect && a.conf().Stream.DirectEnabled && kind != "remux" && srcMode != store.ProxyModeFull {
+		directURL := st.URL // 上游原始地址
+		// handshake 模式：只把**播放列表首地址**换成 /px/，服务端带正确 UA
+		// 去取清单；清单里的分片地址客户端解析后仍直连 CDN。
+		// 这不是"全中转"—— NAS 只承担清单那一跳。要全中转请用 full 模式，
+		// 它走下面的 relay 分支（/live/{id}/index.m3u8 + /live/{id}/seg）。
+		// 反代地址带分片签名（目标 + 到期 + 设备），不是开放代理。
+		proxied := false
+		if srcMode == store.ProxyModeHandshake {
+			proxied = true
+			enc := base64.RawURLEncoding.EncodeToString([]byte(st.URL))
+			pq := url.Values{}
+			pq.Set("exp", strconv.FormatInt(exp, 10))
+			pq.Set("dk", dk)
+			pq.Set("sig", a.signer.SignSegment(0, st.URL, exp, dk))
+			// 必须带 .m3u8：客户端播放器按 URL 后缀选 MediaSource，
+			// 没后缀会把清单当渐进流解析并失败（见 proxyStream 的注释）。
+			directURL = fmt.Sprintf("%s/px/%s.m3u8?%s", a.conf().Server.Prefix, enc, pq.Encode())
+		}
 		ok(w, map[string]any{
 			"channel":   map[string]any{"id": ch.ID, "name": ch.Name, "logo": ch.Logo},
 			"kind":      kind,
 			"mode":      "direct",
-			"url":       st.URL, // 上游原始地址
+			"url":       directURL,
 			"ua":        st.UserAgent(),
 			"headers":   st.Headers(),
 			"expires":   exp,
 			"stream_id": st.ID,
+			"proxy":     proxied,
 		})
 		a.st.Audit(r.Context(), 0, "play.direct", fmt.Sprint(id), ch.Name, peerIPFrom(r.Context()))
 		return

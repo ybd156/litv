@@ -57,6 +57,17 @@ func (a *API) deviceRegister(w http.ResponseWriter, r *http.Request) {
 		Code      string `json:"code"` // 可选：直接带绑定码则跳过审批
 		// AppVersion 客户端版本号，仅用于管理台展示"装的是哪版"。
 		AppVersion string `json:"app_version"`
+		// DLKey 设备级信封密钥，客户端解析频道模式用（863c9f3 起 APK 必带）。
+		//
+		// 必须声明：decode() 开了 DisallowUnknownFields，未声明的字段会让整个
+		// 注册请求 400「参数错误: json: unknown field "dl_key"」——表现是
+		// **客户端根本绑不上**，而不是某个功能不可用。
+		//
+		// 这里只接收不使用：本服务端没有 /api/v1/tv/channel-src（那条链路只有
+		// edge Worker 实现），客户端拿不到信封会自行回落到服务端下发的频道
+		// （见 android 的 M3uClient.load 失败分支）。等这边真做了 channel-src，
+		// 再把 dl_key 落库并按设备加密。
+		DLKey string `json:"dl_key"`
 	}
 	if err := decode(r, &body); err != nil {
 		outcome = registerBad

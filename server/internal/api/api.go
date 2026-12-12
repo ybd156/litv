@@ -128,6 +128,10 @@ type API struct {
 	manSlots     map[int64]*manifestSlot
 	streamClient *http.Client
 
+	// proxyClientHTTP 是源级反代（/px/）专用的出站客户端。
+	// 与 segClient 分开：反代要求 DisableCompression，分片代理不需要。
+	proxyClientHTTP *http.Client
+
 	// ---- 源刷新（A2）：异步 + 单飞 + 全局并发上限 ----
 	refreshMu  sync.Mutex
 	refreshing map[int64]time.Time // sourceID -> 开始时间（只有在跑时存在）
@@ -178,6 +182,7 @@ func New(cfg *config.Config, st *store.Store, hub *stream.Hub, version string) *
 		streamClient: streamClient,
 	}
 	a.segClient = &http.Client{Transport: a.segTransport()}
+	a.proxyClientHTTP = &http.Client{Transport: a.proxyTransport()}
 	a.importSource = a.defaultImportSource
 	// New 里就必须把配置放进 atomic：之后所有读都走 conf()。
 	a.cfgPtr.Store(cfg)
@@ -463,6 +468,10 @@ func (a *API) Handler(viaGateway bool) http.Handler {
 	r.Get("/live/{id}/remux.m3u8", a.liveRemuxPlaylist)
 	r.Get("/live/{id}/remux/{seg}", a.liveRemuxSegment)
 	r.Get("/live/{id}/seg", a.liveSegment)
+
+	// 源级反代：客户端直连被阻断的源站时，play 会给出这个前缀。
+	// 地址带 SignSegment 签名，不是开放代理。
+	r.Get("/px/{enc}", a.proxyStream)
 
 	// 台标出图：公开访问，终端/浏览器/DLNA 都要能直接拉
 	r.Get("/logo/{id}", a.serveLogo)

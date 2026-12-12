@@ -65,11 +65,11 @@
 - `/live/*` 是公开路径，但靠 **HMAC 签名 + 过期时间**保护，不是匿名可取。
 - `/dlna` 是 `chi.Mount` + `StripPrefix` 挂载的独立 handler，不经过上面的中间件链。
 
-## 四、路由总表（92 条）
+## 四、路由总表（93 条）
 
 ### 一、公开入口（无身份中间件）
 
-共 12 条。
+共 13 条。
 
 | 方法 | 路径 | 处理器 | 源码位置 |
 |---|---|---|---|
@@ -84,6 +84,7 @@
 | `GET` | `/live/{id}/remux.m3u8` | `a.liveRemuxPlaylist` | [api.go:438](../../server/internal/api/api.go#L438) |
 | `GET` | `/live/{id}/remux/{seg}` | `a.liveRemuxSegment` | [api.go:439](../../server/internal/api/api.go#L439) |
 | `GET` | `/live/{id}/seg` | `a.liveSegment` | [api.go:440](../../server/internal/api/api.go#L440) |
+| `GET` | `/px/{enc}` | `a.proxyStream` | [api.go:444](../../server/internal/api/api.go#L444) |
 | `GET` | `/logo/{id}` | `a.serveLogo` | [api.go:443](../../server/internal/api/api.go#L443) |
 
 ### 二、管理台（`requireAdmin`）

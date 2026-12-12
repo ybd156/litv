@@ -4361,13 +4361,20 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
         // （如 cctv1-MCP / cctv1-AV3A），一条坏不代表别的坏。
         // 以前是先重试直连、重试同一条坏线路 —— 那条线路本身有问题时，
         // 重试多少次都一样，用户看到的就是"突然失败，然后一直不播"。
-        if (tryNextStreamLine(message)) return
+        // 换线路是异步的：有下一条就切过去，一条都没有才继续往下走。
+        if (tryNextStreamLine(message) { onErrorNoStreamLeft(message) }) return
+    }
 
+    /** [onError] 在「这个台没有别的线路可换」之后的处理。 */
+    private fun onErrorNoStreamLeft(message: String) {
         // 没有其它线路可换 → 才按直连失败处理（静默重试 / 底部提示）。
+        // 线路刚才已经在 onError 里试过一轮了，这里直接进重试，
+        // 不要再调 handleDirectFailure（那会重复问一次线路列表）。
         if (currentPlayMode == "direct") {
             current?.let { directBrokenChannels += it.id }
             Log.w(TAG, "直连失败（内核层）: $message")
-            if (handleDirectFailure(message)) return
+            current?.let { directFailureAfterStreams(it, message) }
+            return
         }
         // 走到这里才是真正放弃：上报 error，让服务端能区分"起播失败"与"卡顿"。
         current?.let {
@@ -4383,7 +4390,7 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
         switchTip.text = "播放出错 · 按 OK 重试"
         switchTip.visibility = View.VISIBLE
         playFailedPending = true
-            hideSplashOverlay()
+        hideSplashOverlay()
     }
 
     /**
@@ -4499,12 +4506,31 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
      * 策略在 [RelayDecision] 里，默认（用户没开自动中转）**不自动切**，
      * 而是把原因说清楚 + 给两个明确动作。
      *
-     * @return true 表示已经接手（要么已改走中转重播，要么已弹出选择），调用方别再往下报错
+     * @return true 表示已经接手（换了线路、已改走中转、或已给出提示），调用方别再往下报错
      */
     private fun handleDirectFailure(reason: String): Boolean {
         val ch = current ?: return false
         hideLoading()
 
+        // ⓪ 先换线路，再重试，最后才提示。
+        //
+        // 直连失败绝大多数是「这条线路的问题」：同一个台往往挂着多条线路
+        // （不同 CDN、不同协议、MCP 与原站混排），一条被运营商 RST 不代表别的也不行。
+        // 以前这里直接原地重试同一条线路，用户看到的就是「明明有 10 条线路，
+        // 却一直在这条上撞，最后弹一句连不上」。
+        //
+        // 换线路是异步的（要问服务端这个台还有哪几条），所以没有下一条时
+        // 从回调里继续走 directFailureAfterStreams。
+        tryNextStreamLine(reason) { directFailureAfterStreams(ch, reason) }
+        return true
+    }
+
+    /**
+     * [handleDirectFailure] 在「这个台没有别的线路可换」之后的处理。
+     *
+     * 顺序没变：先静默重试当前线路，重试用尽才给底部提示条 / 自动中转。
+     */
+    private fun directFailureAfterStreams(ch: Channel, reason: String) {
         // ① 先自己重试，不打扰用户。
         //
         // 直播源的直连失败绝大多数是瞬时的：握手被打断、DNS 刚换过、
@@ -4522,14 +4548,14 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
                 // 重试等于什么都不做（画面一直卡着）。
                 current?.let { if (it.id == ch.id) playChannel(it, currentStreamId, forceRebuild = true) }
             }, 1200)
-            return true
+            return
         }
 
         // ② 重试用尽：给底部提示条（不遮画面），按 OK 才展开可操作面板。
         switchTip.text = "这条线路连不上（${directFailureText(reason)}）· 按 OK 重试"
         switchTip.visibility = View.VISIBLE
         playFailedPending = true
-            hideSplashOverlay()
+        hideSplashOverlay()
 
         when (RelayDecision.decide(
             autoRelay = app.prefs.autoRelay,
@@ -4546,7 +4572,6 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
             // 默认什么都不弹：底部提示条已经说明情况，按 OK 才展开可操作面板。
             RelayDecision.Action.SHOW_ERROR, RelayDecision.Action.RETRY_DIRECT -> Unit
         }
-        return true
     }
 
     // 播放错误不再用弹层：弹层会抢遥控器焦点（用户换不了台），
@@ -4648,26 +4673,37 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
     /**
      * 自动换下一条线路。
      *
-     * 返回 true 表示"已经在换线，先别显示错误"；false 表示没有可换的线路，
-     * 让调用方照常把错误显示出来。
+     * 返回 true 表示"已经在换线，先别显示错误"；false 表示当前没有频道，调用方自己处理。
+     *
+     * 「有没有下一条」只能异步问服务端，所以这里无法同步返回结果：
+     * 有下一条就切过去播放；一条都没有（或者线路列表拉不到）时调 [onNone]，
+     * 由调用方接着走"静默重试 → 提示条 / 自动中转"——不要在换线的地方直接判死，
+     * 否则用户明明还有重试额度也会被跳过。
      */
-    private fun tryNextStreamLine(reason: String): Boolean {
+    private fun tryNextStreamLine(reason: String, onNone: () -> Unit): Boolean {
         val ch = current ?: return false
+        Log.i(TAG, "尝试换线路（原因：${directFailureText(reason)}），本台已试 ${triedStreams.size} 条")
         app.api.streams(ch.id,
             onOk = { list ->
+                // 异步期间用户可能已经换台：旧回调不能把画面切回去。
+                if (current?.id != ch.id) return@streams
                 val next = list.firstOrNull { it.id !in triedStreams }
                 if (next == null) {
-                    switchTip.text = "播放出错：$reason"
-                    switchTip.visibility = View.VISIBLE
-                    toastTip("这个台的线路都试过了，仍无法播放")
+                    onNone()
                     return@streams
                 }
                 toastTip("换线路重试：${next.label}")
-                playChannel(ch, next.id)
+                // 新线路重新给满静默重试额度：每条线路的失败互不牵连，
+                // 否则第一条线路把额度耗光后，后面几条连重试机会都没有。
+                directRetryLeft = DIRECT_RETRY_MAX
+                // forceRebuild：换线路必须真的重建播放内核。
+                // 否则旧线路的会话/缓冲还挂着，新地址的 prepare 可能被缓存跳过，
+                // 表现就是"换了线路画面还是不动"。
+                playChannel(ch, next.id, forceRebuild = true)
             },
             onErr = {
-                switchTip.text = "播放出错：$reason"
-                switchTip.visibility = View.VISIBLE
+                // 拿不到线路列表不能卡住播放，按"没有可换线路"交回调用方。
+                if (current?.id == ch.id) onNone()
             })
         return true
     }

@@ -48,6 +48,56 @@ type Source struct {
 	// 全局 UA 只能覆盖一种情况，所以按源配，导入时写进每条线路的 headers_json，
 	// 之后不管是服务端代理还是客户端直连，都带这个 UA。
 	UserAgent string `json:"user_agent"`
+
+	// ProxyMode 决定这个源的播放链路要不要经服务端。三种取值：
+	//
+	//	""         不处理。play 把上游地址原样给客户端，客户端直连源站。
+	//	"handshake" 只反代首地址。play 把播放列表地址换成 /px/{enc}，
+	//	           服务端带正确 UA 去取清单；清单里的分片地址由客户端
+	//	           解析后**直连 CDN**（/px/ 只代理被签名的那一个 URL）。
+	//	           适合"清单那一跳被运营商按 SNI 阻断、分片 CDN 没问题"的源，
+	//	           NAS 只承担清单流量。
+	//	"full"     整个链路都经服务端。play 直接返回 /live/{id}/index.m3u8，
+	//	           清单与分片全部由服务端取回转发，源站流量与带宽全落在 NAS 上。
+	//	           适合"清单和分片都被阻断"或"客户端拿不到分片 CDN"的源。
+	//
+	// 早先只有 ProxyEnabled 一个布尔位，把 handshake 与 full 混成一件事，
+	// 界面上写"流量全走服务端"而实际只反代了首地址——描述不准，已纠正。
+	ProxyMode string `json:"proxy_mode"`
+
+	// ProxyEnabled 是 ProxyMode 的兼容视图，等价于 ProxyMode == "handshake"。
+	// 保留它是为了让老管理台/老客户端仍能读到一个布尔值；
+	// 新代码只认 ProxyMode。
+	ProxyEnabled bool `json:"proxy_enabled"`
+}
+
+// 源级播放链路模式。见 Source.ProxyMode 的说明。
+const (
+	// ProxyModeOff 不处理，客户端直连上游。
+	ProxyModeOff = ""
+	// ProxyModeHandshake 只反代播放列表首地址，分片由客户端直连 CDN。
+	ProxyModeHandshake = "handshake"
+	// ProxyModeFull 清单与分片全部经服务端转发。
+	ProxyModeFull = "full"
+)
+
+// normalizeProxyMode 把库里的原始值收敛成三种合法取值。
+// 老库只有 proxy_enabled 布尔位，它对应 handshake，不是 full。
+func normalizeProxyMode(mode string, legacyEnabled bool) string {
+	switch mode {
+	case ProxyModeHandshake, ProxyModeFull:
+		return mode
+	}
+	if legacyEnabled {
+		return ProxyModeHandshake
+	}
+	return ProxyModeOff
+}
+
+// effectiveProxyMode 用于写入：ProxyMode 优先，其次回落到旧的布尔位。
+// 这样老管理台只发 proxy_enabled 时行为不变。
+func effectiveProxyMode(v Source) string {
+	return normalizeProxyMode(v.ProxyMode, v.ProxyEnabled)
 }
 
 // Channel 是编排后的频道。

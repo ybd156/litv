@@ -112,6 +112,49 @@ func Parse(raw []byte, typ string) ([]Item, error) {
 	}
 }
 
+// ParseDeclared 按「声明的格式」解析，但**内容优先**。
+//
+// 源记录里的 type 是人手选的（管理台表单的默认值还是 m3u），选错了不会报错，
+// 只会静默产出垃圾：ParseM3U 对任何不以 #EXTINF 开头的行走「地址当名字」的
+// 退化分支，于是一个 TXT 源会变成上千个名字等于整行（`CCTV1,http://…`）、
+// 分组「未分组」、线路数 1 的假频道 —— 看起来"有数据"，其实一条都播不了。
+//
+// 所以声明格式解出退化结果时，用 Detect 认出的格式再解一次，取非退化的那个。
+// 返回**实际使用**的格式，供调用方决定是否还要跟 TVBox 的第二跳。
+func ParseDeclared(raw []byte, declared string) ([]Item, string, error) {
+	typ := declared
+	if typ == "" || typ == "auto" {
+		typ = Detect(raw)
+	}
+	items, err := Parse(raw, typ)
+	// 认不出更具体的格式（unknown/empty/html）就别乱换，否则「一串裸地址」
+	// 这种合法源会被换成解析不出东西的格式。
+	alt := Detect(raw)
+	usable := alt == "m3u" || alt == "txt" || alt == "tvbox" || alt == "json"
+	if usable && alt != typ && (err != nil || len(items) == 0 || degenerate(items)) {
+		if altItems, altErr := Parse(raw, alt); altErr == nil && len(altItems) > 0 && !degenerate(altItems) {
+			return altItems, alt, nil
+		}
+	}
+	return items, typ, err
+}
+
+// degenerate 判断解析结果是不是「名字就是地址」的退化产物。
+//
+// 真实源里名字不会与地址逐字相同；出现过半就说明这份文本不是按声明格式写的。
+func degenerate(items []Item) bool {
+	if len(items) == 0 {
+		return false
+	}
+	same := 0
+	for _, it := range items {
+		if it.Name != "" && it.Name == it.URL {
+			same++
+		}
+	}
+	return same*2 > len(items)
+}
+
 var (
 	reAttr = regexp.MustCompile(`([a-zA-Z0-9_-]+)="([^"]*)"`)
 	// 频道名尾部的 `$` 说明后缀，例如「CCTV1$高清」；`$!` 表示白名单标记，入库前必须剥离

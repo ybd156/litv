@@ -515,6 +515,11 @@ func isAPIPath(p string) bool {
 	if len(p) >= 6 && p[:6] == "/logo/" {
 		return true
 	}
+	// 源级反代（客户端直连被阻断时的取流入口）。必须走 API 路由：
+	// 落到静态处理器会被 SPA 回落成 index.html，客户端拿到的是 HTML 而不是流。
+	if len(p) >= 4 && p[:4] == "/px/" {
+		return true
+	}
 	return false
 }
 

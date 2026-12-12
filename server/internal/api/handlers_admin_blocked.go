@@ -69,16 +69,41 @@ func (a *API) blockedInfo(w http.ResponseWriter, r *http.Request) {
 			cands = append(cands, map[string]any{"name": name, "count": 0, "blocked": true})
 		}
 	}
+	// 空清单必须序列化成 []，不能是 null。
+	//
+	// nil slice 会编成 null，而前端 BlockedView 里是 `data.groups.length`——
+	// `data?.groups.length` 只挡住了 data 为 null，没挡住 groups 为 null，
+	// 于是 `null.length` 抛 TypeError。异常发生在**渲染阶段**：loading 已经被
+	// useAsyncData 的 finally 置回 false，但这次渲染整块失败、DOM 不更新，
+	// 用户看到的就是「屏蔽页一直转圈」。所以这里是契约的一部分，不是防御。
+	blockedGroups := l.Groups
+	if blockedGroups == nil {
+		blockedGroups = []string{}
+	}
+	blockedChannels := l.Channels
+	if blockedChannels == nil {
+		blockedChannels = []string{}
+	}
 	ok(w, map[string]any{
-		"groups":     l.Groups,
-		"channels":   l.Channels,
+		"groups":     blockedGroups,
+		"channels":   blockedChannels,
 		"candidates": cands,
 	})
 }
 
 // decodeBlockRule 解析 {kind,value}。只认这两个字段——多传的字段
 // 说明调用方和我理解的契约不一样，宁可 1001 也不要静默忽略。
+//
+// 两种来源都认，因为两条真实调用路径本来就不同：
+//   - POST 走 JSON 请求体（管理台 addBlocked / edge Worker 同形）
+//   - DELETE 走查询参数（管理台 http.del('blocked', {kind,value}) 把参数
+//     拼在 query 上，edge 的 adminDelBlocked 也是从 URL 取的）
+//
+// 只认请求体时，DELETE 必然 400「参数错误」，界面上「解除屏蔽」就永远失败。
 func decodeBlockRule(w http.ResponseWriter, r *http.Request) (string, string, error) {
+	if q := r.URL.Query(); strings.TrimSpace(q.Get("kind")) != "" {
+		return strings.TrimSpace(q.Get("kind")), strings.TrimSpace(q.Get("value")), nil
+	}
 	var body struct {
 		Kind  string `json:"kind"`
 		Value string `json:"value"`

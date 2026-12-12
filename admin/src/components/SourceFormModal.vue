@@ -2,7 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { NButton, NForm, NFormItem, NInput, NModal, NSelect, NSpace, NSwitch } from 'naive-ui'
 import * as sourcesApi from '@/api/modules/sources'
-import type { Source, SourceInput, SourceType } from '@/api/types'
+import type { ProxyMode, Source, SourceInput, SourceType } from '@/api/types'
 import { toErrorMessage } from '@/api/errors'
 import { toast } from '@/utils/feedback'
 
@@ -15,10 +15,12 @@ const emit = defineEmits<{
 const saving = ref(false)
 const form = reactive<SourceInput>({
   name: '',
-  type: 'm3u',
+  type: 'auto',
   url: '',
   enabled: true,
   user_agent: '',
+  proxy_mode: 'off',
+  proxy_enabled: false,
 })
 const errors = reactive<{ name: string; url: string }>({ name: '', url: '' })
 
@@ -46,11 +48,42 @@ const uaPresets: Array<{ label: string; value: string }> = [
 ]
 
 const typeOptions: Array<{ label: string; value: SourceType; tip: string }> = [
+  { label: '自动识别（推荐）', value: 'auto', tip: '按内容判断格式，TXT 源不会认错' },
   { label: 'M3U / M3U8 播放列表', value: 'm3u', tip: '#EXTINF 格式，最常见' },
   { label: 'TXT 频道表', value: 'txt', tip: '「分组,#genre#」+「名称,地址」两列文本' },
   { label: 'TVBox 直播 JSON', value: 'tvbox', tip: 'TVBox 的 lives 数组配置' },
   { label: '自定义 JSON', value: 'json', tip: '自建接口返回的 JSON 列表' },
 ]
+
+/**
+ * 三种播放链路的代价差一个数量级，必须分开写。
+ *
+ * 早先只有一个「走服务端反代」开关，文案说「客户端只连 LITV，
+ * 由服务端带 UA 去取，代价是源站流量走 NAS 带宽」——前半句只说中了
+ * 播放列表那一跳，分片其实还是客户端直连 CDN，所以后半句是错的。
+ * 用户按字面理解会发现 NAS 带宽并没有涨那么多，反而以为开关没生效。
+ */
+const proxyModeOptions: Array<{ label: string; value: ProxyMode; tip: string }> = [
+  {
+    label: '不走服务端（默认）',
+    value: 'off',
+    tip: '客户端直连源站，服务端不参与流量。',
+  },
+  {
+    label: '只反代播放列表（握手）',
+    value: 'handshake',
+    tip: '服务端替客户端去取 .m3u8 首地址并带正确 UA；清单里的分片仍由客户端直连 CDN。适合「清单那一跳被运营商按 SNI 阻断」的源，NAS 只承担清单流量。',
+  },
+  {
+    label: '整个链路走服务端（全中转）',
+    value: 'full',
+    tip: '清单与分片全部由服务端取回转发，客户端只连 LITV。适合「清单和分片都被阻断」的源；源站流量与带宽全部落在 NAS 上。',
+  },
+]
+
+const proxyModeTip = computed(
+  () => proxyModeOptions.find((o) => o.value === form.proxy_mode)?.tip ?? '',
+)
 
 watch(
   () => props.show,
@@ -60,10 +93,14 @@ watch(
     errors.url = ''
     const s = props.source
     form.name = s?.name ?? ''
-    form.type = (s?.type as SourceType) ?? 'm3u'
+    form.type = (s?.type as SourceType) ?? 'auto'
     form.url = s?.url ?? ''
     form.enabled = s?.enabled ?? true
     form.user_agent = s?.user_agent ?? ''
+    form.proxy_mode = s?.proxy_mode ?? (s?.proxy_enabled ? 'handshake' : 'off')
+    // 老字段跟新字段一起维护：老服务端只认 proxy_enabled，
+    // 新服务端以 proxy_mode 为准。两边都给，升级期间都不会丢设置。
+    form.proxy_enabled = form.proxy_mode === 'handshake'
   },
 )
 
@@ -87,6 +124,8 @@ async function submit(): Promise<void> {
       url: form.url.trim(),
       enabled: form.enabled,
       user_agent: (form.user_agent ?? '').trim(),
+      proxy_mode: form.proxy_mode,
+      proxy_enabled: form.proxy_mode === 'handshake',
     }
     if (props.source?.id) {
       await sourcesApi.updateSource(props.source.id, payload)
@@ -161,6 +200,16 @@ function close(): void {
           <NSwitch v-model:value="form.enabled" />
           <span class="tip">关掉后不会自动刷新，但频道还在</span>
         </NSpace>
+      </NFormItem>
+
+      <NFormItem label="播放链路">
+        <NSelect v-model:value="form.proxy_mode" :options="proxyModeOptions" />
+        <p class="tip">{{ proxyModeTip }}</p>
+        <p class="tip">
+          源站被运营商按域名阻断时才会用到。区别在于<strong>哪一段流量落在 NAS 上</strong>：
+          两种反代模式都只是把客户端和源站之间的一段换成服务端去连，
+          并不都是「所有流量经 NAS」。
+        </p>
       </NFormItem>
     </NForm>
 

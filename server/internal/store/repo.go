@@ -54,7 +54,7 @@ func scanUser(row *sql.Row) (*User, error) {
 func (s *Store) ListSources(ctx context.Context) ([]Source, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id,name,type,url,enabled,last_fetch_at,last_error,channel_count,created_at,user_agent,
-		        parsed_count,last_result_json
+		        parsed_count,last_result_json,proxy_enabled,proxy_mode
 		 FROM sources ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -63,12 +63,15 @@ func (s *Store) ListSources(ctx context.Context) ([]Source, error) {
 	out := []Source{}
 	for rows.Next() {
 		var v Source
-		var en int
+		var en, pe int
+		var pm string
 		if err := rows.Scan(&v.ID, &v.Name, &v.Type, &v.URL, &en, &v.LastFetchAt, &v.LastError,
-			&v.ChannelCount, &v.CreatedAt, &v.UserAgent, &v.ParsedCount, &v.LastResultJSON); err != nil {
+			&v.ChannelCount, &v.CreatedAt, &v.UserAgent, &v.ParsedCount, &v.LastResultJSON, &pe, &pm); err != nil {
 			return nil, err
 		}
 		v.Enabled = en != 0
+		v.ProxyMode = normalizeProxyMode(pm, pe != 0)
+		v.ProxyEnabled = v.ProxyMode == ProxyModeHandshake
 		out = append(out, v)
 	}
 	return out, rows.Err()
@@ -80,13 +83,14 @@ func (s *Store) ListSources(ctx context.Context) ([]Source, error) {
 // 还容易在 handler 里漏判 not found。
 func (s *Store) GetSource(ctx context.Context, id int64) (*Source, error) {
 	var v Source
-	var en int
+	var en, pe int
+	var pm string
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id,name,type,url,enabled,last_fetch_at,last_error,channel_count,created_at,user_agent,
-		        parsed_count,last_result_json
+		        parsed_count,last_result_json,proxy_enabled,proxy_mode
 		 FROM sources WHERE id=?`, id).
 		Scan(&v.ID, &v.Name, &v.Type, &v.URL, &en, &v.LastFetchAt, &v.LastError,
-			&v.ChannelCount, &v.CreatedAt, &v.UserAgent, &v.ParsedCount, &v.LastResultJSON)
+			&v.ChannelCount, &v.CreatedAt, &v.UserAgent, &v.ParsedCount, &v.LastResultJSON, &pe, &pm)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -94,13 +98,18 @@ func (s *Store) GetSource(ctx context.Context, id int64) (*Source, error) {
 		return nil, err
 	}
 	v.Enabled = en != 0
+	v.ProxyMode = normalizeProxyMode(pm, pe != 0)
+	v.ProxyEnabled = v.ProxyMode == ProxyModeHandshake
 	return &v, nil
 }
 
 // CreateSource 新增源。
 func (s *Store) CreateSource(ctx context.Context, v Source) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO sources(name,type,url,enabled,created_at,user_agent) VALUES(?,?,?,?,?,?)`,
-		v.Name, v.Type, v.URL, boolInt(v.Enabled), Now(), v.UserAgent)
+	mode := effectiveProxyMode(v)
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO sources(name,type,url,enabled,created_at,user_agent,proxy_enabled,proxy_mode) VALUES(?,?,?,?,?,?,?,?)`,
+		v.Name, v.Type, v.URL, boolInt(v.Enabled), Now(), v.UserAgent,
+		boolInt(mode == ProxyModeHandshake), mode)
 	if err != nil {
 		return 0, err
 	}
@@ -109,8 +118,11 @@ func (s *Store) CreateSource(ctx context.Context, v Source) (int64, error) {
 
 // UpdateSource 更新源。
 func (s *Store) UpdateSource(ctx context.Context, v Source) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE sources SET name=?,type=?,url=?,enabled=?,user_agent=? WHERE id=?`,
-		v.Name, v.Type, v.URL, boolInt(v.Enabled), v.UserAgent, v.ID)
+	mode := effectiveProxyMode(v)
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sources SET name=?,type=?,url=?,enabled=?,user_agent=?,proxy_enabled=?,proxy_mode=? WHERE id=?`,
+		v.Name, v.Type, v.URL, boolInt(v.Enabled), v.UserAgent,
+		boolInt(mode == ProxyModeHandshake), mode, v.ID)
 	return err
 }
 
@@ -1007,6 +1019,13 @@ func (snap *importSnapshot) markMatched(id int64) bool {
 func (s *Store) ImportChannels(ctx context.Context, sourceID int64, items []Channel, opts ImportOptions) (ImportStats, error) {
 	stats := ImportStats{Parsed: len(items), Capped: opts.Capped}
 
+	// ---------- 0) 合并历史遗留的「同源同台多行」 ----------
+	//
+	// 必须在读快照之前：snap.byName 是单值索引，重复行还在的时候只会命中
+	// 其中一条，其余行永远 markMissing 却不会被删除，界面上一直留着重复的台。
+	// 合并失败不阻塞导入——重复行只是暂时还在，下次刷新再合并。
+	_, _ = s.mergeDuplicateChannels(ctx, sourceID)
+
 	// ---------- 1) 预取（只读，不占写锁） ----------
 	snap, err := s.loadImportSnapshot(ctx, sourceID)
 	if err != nil {
@@ -1415,6 +1434,157 @@ func (s *Store) markMissing(ctx context.Context, ids []int64) int {
 		_ = tx.Rollback()
 	}
 	return n
+}
+
+// mergeDuplicateChannels 把同一源下 (name, group) 相同的多条频道合并成一条。
+//
+// 为什么需要：早期导入按 name+group 的单值索引判重，同台多线路会建出
+// 多条频道行（一条线路一个台）；markMissing 又只标记不删除，于是管理台上
+// 同一个台出现十几行、每行「1 条线路」。用户要的是「一个台一行、
+// 多条线路挂在下面」。
+//
+// 规则都偏保守，宁可少合并也不误伤：
+//   - 只处理同 source_id、name 与 group_name 完全相同的行；
+//   - 保留 id 最小的一条（最早入库，收藏/续播/录制最可能指向它）；
+//   - 其余行的线路按「主机+路径」并入保留行，重复线路直接丢弃；
+//   - favorites / watch_progress 用 UPDATE OR IGNORE（该设备已经收藏了
+//     保留行时主键冲突，旧行随后被删，语义正好）；
+//   - epg_reminders / recordings 直接改指；
+//   - 删除多余频道行，其 streams 由 ON DELETE CASCADE 清掉。
+//
+// 返回合并掉的频道行数。
+func (s *Store) mergeDuplicateChannels(ctx context.Context, sourceID int64) (int, error) {
+	type dupGroup struct {
+		keep int64
+		dups []int64
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,name,group_name FROM channels WHERE source_id=? ORDER BY id`, sourceID)
+	if err != nil {
+		return 0, err
+	}
+	groups := make(map[string]*dupGroup)
+	for rows.Next() {
+		var id int64
+		var name, group string
+		if serr := rows.Scan(&id, &name, &group); serr != nil {
+			rows.Close()
+			return 0, serr
+		}
+		k := groupKey(name, group)
+		if g, ok := groups[k]; ok {
+			g.dups = append(g.dups, id)
+		} else {
+			groups[k] = &dupGroup{keep: id}
+		}
+	}
+	rerr := rows.Err()
+	rows.Close()
+	if rerr != nil {
+		return 0, rerr
+	}
+
+	total := 0
+	for _, g := range groups {
+		total += len(g.dups)
+	}
+	if total == 0 {
+		return 0, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	merged := 0
+	for _, g := range groups {
+		if len(g.dups) == 0 {
+			continue
+		}
+
+		// 保留行已有的线路 key
+		keepKeys := make(map[string]bool, 4)
+		krows, kerr := tx.QueryContext(ctx, `SELECT url FROM streams WHERE channel_id=?`, g.keep)
+		if kerr != nil {
+			return merged, kerr
+		}
+		for krows.Next() {
+			var u string
+			if serr := krows.Scan(&u); serr != nil {
+				krows.Close()
+				return merged, serr
+			}
+			keepKeys[urlKey(u)] = true
+		}
+		kerr = krows.Err()
+		krows.Close()
+		if kerr != nil {
+			return merged, kerr
+		}
+
+		for _, dup := range g.dups {
+			type rowStream struct {
+				id  int64
+				url string
+			}
+			var list []rowStream
+			srows, qerr := tx.QueryContext(ctx, `SELECT id,url FROM streams WHERE channel_id=?`, dup)
+			if qerr != nil {
+				return merged, qerr
+			}
+			for srows.Next() {
+				var x rowStream
+				if serr := srows.Scan(&x.id, &x.url); serr != nil {
+					srows.Close()
+					return merged, serr
+				}
+				list = append(list, x)
+			}
+			serr := srows.Err()
+			srows.Close()
+			if serr != nil {
+				return merged, serr
+			}
+
+			for _, x := range list {
+				k := urlKey(x.url)
+				if keepKeys[k] {
+					if _, derr := tx.ExecContext(ctx, `DELETE FROM streams WHERE id=?`, x.id); derr != nil {
+						return merged, derr
+					}
+					continue
+				}
+				if _, uerr := tx.ExecContext(ctx,
+					`UPDATE streams SET channel_id=? WHERE id=?`, g.keep, x.id); uerr != nil {
+					return merged, uerr
+				}
+				keepKeys[k] = true
+			}
+
+			for _, q := range []string{
+				`UPDATE OR IGNORE favorites SET channel_id=? WHERE channel_id=?`,
+				`UPDATE OR IGNORE watch_progress SET channel_id=? WHERE channel_id=?`,
+				`UPDATE epg_reminders SET channel_id=? WHERE channel_id=?`,
+				`UPDATE recordings SET channel_id=? WHERE channel_id=?`,
+			} {
+				if _, uerr := tx.ExecContext(ctx, q, g.keep, dup); uerr != nil {
+					return merged, uerr
+				}
+			}
+
+			if _, derr := tx.ExecContext(ctx, `DELETE FROM channels WHERE id=?`, dup); derr != nil {
+				return merged, derr
+			}
+			merged++
+		}
+	}
+	if merged == 0 {
+		return 0, nil
+	}
+	return merged, tx.Commit()
 }
 
 // dedupeSourceStreams 清掉本源频道下「主机+路径」重复的线路，每组只留 id 最大的。

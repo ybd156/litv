@@ -294,6 +294,17 @@ func (s *Store) migrate(ctx context.Context) error {
 	// 这里补一遍。重复执行会报 "duplicate column name"，忽略即可。
 	for _, stmt := range []string{
 		`ALTER TABLE sources ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''`,
+		// 源级反代开关：客户端直连这个源时，改走服务端的 /px/ 反代。
+		// 用于运营商按 SNI 阻断、客户端直连必然 TLS RST 的源站。
+		`ALTER TABLE sources ADD COLUMN proxy_enabled INTEGER NOT NULL DEFAULT 0`,
+		// proxy_mode 把"反代"拆成两种语义完全不同的模式，早先的布尔开关
+		// 把两者混成一个词，描述不准（用户实测指出）：
+		//   handshake = 只把播放列表首地址换成 /px/，服务端带 UA 去取清单；
+		//               m3u8 里的分片仍由客户端直连 CDN，丢的是首跳。
+		//   full      = 整个播放链路（清单 + 分片）都经服务端 /live/{id}/…，
+		//               源站流量与带宽全部落在 NAS 上。
+		// 空串 = 不处理，客户端直连上游。
+		`ALTER TABLE sources ADD COLUMN proxy_mode TEXT NOT NULL DEFAULT ''`,
 		// R17：设备配置版本。必须独立于 bound_at——
 		// 以前用 bound_at 当版本号，改配置时它不变，
 		// 终端永远不知道"配置该重新拉了"，管理台改了参数等于没改。
@@ -365,6 +376,14 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			slog.Warn("增量索引创建失败（可忽略）", "stmt", stmt, "err", err)
 		}
+	}
+	// 老库只有 proxy_enabled 这一个布尔位，它对应的是 handshake 语义
+	// （只反代播放列表首地址），不是 full。回填时按这个映射走，
+	// 不要让升级后的源行为悄悄变成"全中转"。
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE sources SET proxy_mode='handshake'
+		 WHERE proxy_enabled=1 AND (proxy_mode IS NULL OR proxy_mode='')`); err != nil {
+		slog.Warn("回填 proxy_mode 失败（可忽略）", "err", err)
 	}
 
 	if err := s.migrateAdminSessions(ctx); err != nil {

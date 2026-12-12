@@ -24,7 +24,10 @@ const { data, loading, error, run } = useAsyncData<BlockedInfo>(() => blockedApi
 
 const categories = computed(() => data.value?.candidates ?? [])
 const blockedChannels = computed(() => data.value?.channels ?? [])
-const blockedCount = computed(() => data.value?.groups.length ?? 0)
+// 注意是 `groups?.length` 而不是 `groups.length`：服务端历史版本在清单为空时
+// 会返回 `"groups": null`，`data?.groups.length` 只挡住了 data 为 null，
+// 随后 `null.length` 抛 TypeError，渲染整块失败、页面停在转圈上。
+const blockedCount = computed(() => data.value?.groups?.length ?? 0)
 
 const busy = ref('')
 const newChannel = ref('')

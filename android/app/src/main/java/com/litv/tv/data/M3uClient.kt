@@ -24,12 +24,26 @@ object M3uClient {
 
     private const val TAG = "M3uClient"
 
-    /** 缓存格式版本：解析逻辑改了（如补 epgId）就 +1，强制重解析一次 */
-    private const val CACHE_FORMAT = 5
+    /**
+     * 缓存格式版本：解析逻辑改了（如补 epgId）就 +1，强制重解析一次。
+     *
+     * 6：支持 TXT 源（`分组,#genre#` + `频道名,地址`）。旧缓存是按"M3U only"
+     * 的解析器写的，TXT 源在里面一条频道都没有；不 +1 的话版本号没变，
+     * build() 会一直命中那份空表，用户即使升级也看不到台。
+     */
+    private const val CACHE_FORMAT = 6
 
     /** 临时诊断：打印前几条没取到 tvg-id 的 EXTINF 原文 */
     private var dbgLines = 0
     private var dbgBuild = 0
+
+    /**
+     * 日志出口。单测（纯 JVM，不开 `unitTests.isReturnDefaultValues`）里
+     * `android.util.Log` 会抛 "Method ... not mocked"，解析路径上任何一句
+     * 日志都会把测试变成假红。测试把它置空即可，生产默认走 Log。
+     */
+    internal var logInfo: (String) -> Unit = { Log.i(TAG, it) }
+    internal var logWarn: (String) -> Unit = { Log.w(TAG, it) }
 
     data class Parsed(
         val version: String,
@@ -295,6 +309,47 @@ object M3uClient {
         defaultUa: String = "",
         defaultReferer: String = "",
     ) {
+        // ★ 先判格式，再分流。
+        //
+        // 以前这里只有 M3U 一条路：不是 `#EXTINF` 开头的地址行一律被
+        // `if (!pending) continue` 丢掉。于是 TXT 源（`分组,#genre#` +
+        // `频道名,地址`）整份被跳过 —— 一条频道都构造不出来，build() 拿到
+        // 空表就回落，用户看到的就是「这个源没识别出来」。
+        // 国内 IPTV 源里 TXT 是主流形态，不是边缘格式。
+        //
+        // 判据逐条对齐 edge/scripts/build.mjs 的 detectFormat：
+        // 名字必须与 D1 里 channels.name 一致，否则按名字下发的
+        // 屏蔽清单（policy.channels_hidden）会全部失效。
+        if (detectFormat(text) == "txt") {
+            mergeTXT(text, merged, urlById, headersById, defaultUa, defaultReferer)
+            return
+        }
+        mergeM3U(text, merged, urlById, headersById, defaultUa, defaultReferer)
+    }
+
+    /** 格式嗅探：与 build.mjs 的 detectFormat、server 的 parse.Detect 同一套判据。 */
+    private fun detectFormat(text: String): String {
+        val t = text.removePrefix("\uFEFF").trimStart()
+        if (t.isEmpty()) return "empty"
+        if (t[0] == '{' || t[0] == '[') return "json"
+        if (t[0] == '<') return "html"
+        val head = t.take(512)
+        if (head.contains("#EXTM3U") || head.contains("#EXTINF")) return "m3u"
+        if (head.contains("#genre#")) return "txt"
+        for (line in head.lines()) {
+            if (line.contains(',') && line.contains("://")) return "txt"
+        }
+        return "unknown"
+    }
+
+    private fun mergeM3U(
+        text: String,
+        merged: MutableMap<String, Channel>,
+        urlById: MutableMap<Long, String>,
+        headersById: MutableMap<Long, Map<String, String>>,
+        defaultUa: String,
+        defaultReferer: String,
+    ) {
         var name = ""
         var tvgId = ""
         var logo = ""
@@ -314,7 +369,7 @@ object M3uClient {
                 tvgId = attr(head, "tvg-id")
                 if (tvgId.isEmpty() && dbgLines < 3) {
                     dbgLines++
-                    Log.w(TAG, "EXTINF 没取到 tvg-id，原文=" + head.take(160))
+                    logWarn("EXTINF 没取到 tvg-id，原文=" + head.take(160))
                 }
                 logo = attr(head, "tvg-logo")
                 group = attr(head, "group-title")
@@ -341,37 +396,116 @@ object M3uClient {
             if (line.startsWith("#")) continue
             if (!pending) continue
 
-            val key = if (tvgId.isNotEmpty()) "id:$tvgId" else "name:" + normalizeName(name)
-            val id = key.hashCode().toLong() and 0x7FFFFFFFL
-            if (!merged.containsKey(key)) {
-                merged[key] = Channel(
-                    id = id,
-                    number = merged.size + 1,
-                    name = name,
-                    group = group.ifEmpty { "未分组" },
-                    logo = logo,
-                    tvgId = tvgId,
-                    epgId = tvgId,
-                    enabled = true,
-                )
-                if (dbgBuild < 3) {
-                    dbgBuild++
-                    Log.i(TAG, "构造 tvgId='${merged[key]?.tvgId}' epgId='${merged[key]?.epgId}' name='$name'")
-                }
-                urlById[id] = line
-                // 频道自己没写 #EXTVLCOPT 时，用**源级别**的 UA/Referer 兜底。
-                // 源的 UA 配在管理台的 sources 里，只用在"拉 m3u"上一次是不够的：
-                // 播放同样要带，否则源站校验不通过 —— 用户看到的就是"手动选台 UA 没了"。
-                val effUa = ua.ifEmpty { defaultUa }
-                val effReferer = referer.ifEmpty { defaultReferer }
-                if (effUa.isNotEmpty() || effReferer.isNotEmpty()) {
-                    val h = HashMap<String, String>()
-                    if (effUa.isNotEmpty()) h["User-Agent"] = effUa
-                    if (effReferer.isNotEmpty()) h["Referer"] = effReferer
-                    headersById[id] = h
-                }
-            }
+            putChannel(name, tvgId, logo, group, line, ua, referer, defaultUa, defaultReferer,
+                merged, urlById, headersById)
             pending = false
+        }
+    }
+
+    /**
+     * TXT 源：`分组,#genre#` 切组，`频道名,地址` 一条频道。
+     *
+     * 与 build.mjs 的 parseTXT 严格一致（不做 `$` 后缀剥离、不做额外过滤）——
+     * 服务端的 channels.name 就是那套规则算出来的，这里多改一处就会让
+     * 按名字下发的屏蔽/改名对不上。
+     */
+    private fun mergeTXT(
+        text: String,
+        merged: MutableMap<String, Channel>,
+        urlById: MutableMap<Long, String>,
+        headersById: MutableMap<Long, Map<String, String>>,
+        defaultUa: String,
+        defaultReferer: String,
+    ) {
+        var group = "未分组"
+        for (raw in text.lines()) {
+            val line = raw.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+
+            if (line.contains("#genre#")) {
+                val g = line.substringBefore(',').replace("#genre#", "").trim()
+                if (g.isNotEmpty()) group = g
+                continue
+            }
+
+            val (name, url) = splitNameURL(line)
+            if (url.isEmpty() || !looksLikeURL(url)) continue
+
+            putChannel(name, "", "", group, url, "", "", defaultUa, defaultReferer,
+                merged, urlById, headersById)
+        }
+    }
+
+    /** 与 parse.go / build.mjs 同一份协议白名单。 */
+    private val URL_PROTOCOLS = listOf(
+        "http://", "https://", "rtsp://", "rtmp://", "rtp://", "udp://",
+        "rtp2://", "p3p://", "p2p://", "mitv://", "igmp://", "file://",
+    )
+
+    private fun looksLikeURL(s: String): Boolean {
+        val t = s.trim().lowercase()
+        return URL_PROTOCOLS.any { t.startsWith(it) }
+    }
+
+    /**
+     * 把 `名字,地址` 拆开：从右往左找第一个后面紧跟协议头的逗号
+     * （频道名里可能带逗号，地址也可能是 `rtp://239.1.1.1:5002` 这种）。
+     */
+    private fun splitNameURL(line: String): Pair<String, String> {
+        for (i in line.length - 1 downTo 0) {
+            if (line[i] != ',') continue
+            val rest = line.substring(i + 1).trim()
+            if (looksLikeURL(rest)) return line.substring(0, i).trim() to rest
+        }
+        val idx = line.indexOf(',')
+        if (idx < 0) return "" to ""
+        return line.substring(0, idx).trim() to line.substring(idx + 1).trim()
+    }
+
+    /** 构造/合并一条频道（M3U 与 TXT 共用，保证两边的键与 headers 规则一致）。 */
+    private fun putChannel(
+        name: String,
+        tvgId: String,
+        logo: String,
+        group: String,
+        url: String,
+        ua: String,
+        referer: String,
+        defaultUa: String,
+        defaultReferer: String,
+        merged: MutableMap<String, Channel>,
+        urlById: MutableMap<Long, String>,
+        headersById: MutableMap<Long, Map<String, String>>,
+    ) {
+        val key = if (tvgId.isNotEmpty()) "id:$tvgId" else "name:" + normalizeName(name)
+        val id = key.hashCode().toLong() and 0x7FFFFFFFL
+        if (merged.containsKey(key)) return
+
+        merged[key] = Channel(
+            id = id,
+            number = merged.size + 1,
+            name = name,
+            group = group.ifEmpty { "未分组" },
+            logo = logo,
+            tvgId = tvgId,
+            epgId = tvgId,
+            enabled = true,
+        )
+        if (dbgBuild < 3) {
+            dbgBuild++
+            logInfo("构造 tvgId='${merged[key]?.tvgId}' epgId='${merged[key]?.epgId}' name='$name'")
+        }
+        urlById[id] = url
+        // 频道自己没写 #EXTVLCOPT 时，用**源级别**的 UA/Referer 兜底。
+        // 源的 UA 配在管理台的 sources 里，只用在"拉 m3u"上一次是不够的：
+        // 播放同样要带，否则源站校验不通过 —— 用户看到的就是"手动选台 UA 没了"。
+        val effUa = ua.ifEmpty { defaultUa }
+        val effReferer = referer.ifEmpty { defaultReferer }
+        if (effUa.isNotEmpty() || effReferer.isNotEmpty()) {
+            val h = HashMap<String, String>()
+            if (effUa.isNotEmpty()) h["User-Agent"] = effUa
+            if (effReferer.isNotEmpty()) h["Referer"] = effReferer
+            headersById[id] = h
         }
     }
 

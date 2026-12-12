@@ -49,6 +49,7 @@ const failedCount = computed(
 )
 
 const TYPE_LABEL: Record<string, string> = {
+  auto: '自动',
   m3u: 'M3U',
   txt: 'TXT',
   tvbox: 'TVBox',
@@ -278,6 +279,16 @@ const columns: DataTableColumns<Source> = [
         ),
         kv('上次结果', detail || '—'),
         kv('上游条数', typeof row.parsed_count === 'number' ? `${row.parsed_count} 条` : '—'),
+        // 三态必须分开写：handshake 只反代清单首地址，分片还是客户端直连 CDN。
+        // 旧文案「客户端经 LITV 取流」把两者混成一个意思，与实际不符。
+        kv(
+          '播放链路',
+          row.proxy_mode === 'full'
+            ? '全中转（清单 + 分片都经 LITV）'
+            : row.proxy_mode === 'handshake' || row.proxy_enabled
+              ? '握手反代（只反代播放列表首地址，分片直连 CDN）'
+              : '客户端直连（不走服务端）',
+        ),
         msg ? kv('错误原因', msg, { danger: true }) : null,
         detailActions(row),
       ])

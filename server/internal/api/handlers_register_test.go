@@ -95,6 +95,76 @@ func TestDeviceRegisterPlatformSwitchRejected(t *testing.T) {
 	}
 }
 
+// registerRaw 按原样发一个注册请求体，用来覆盖客户端真实 payload 形状。
+func registerRaw(t *testing.T, a *API, payload map[string]any) *httptest.ResponseRecorder {
+	t.Helper()
+	body, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/device/register", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	a.Handler(false).ServeHTTP(rec, req)
+	return rec
+}
+
+// TestDeviceRegisterAcceptsDlKey 回归：APK 必带的 dl_key 不能被拒。
+//
+// 修复前必然失败：863c9f3 起 Android 的注册请求多带了 dl_key（设备级信封密钥），
+// 而 Go 侧 body struct 没声明它，decode() 又开了 DisallowUnknownFields，
+// 于是返回 400 `参数错误: json: unknown field "dl_key"` ——
+// **新版 APK 绑不上任何 Go 服务端**，界面上的表现就是「绑定失败」。
+//
+// 这条断言的是"能绑上（pending）"，不是"dl_key 生效"：本服务端没有
+// /api/v1/tv/channel-src，客户端拿不到信封会回落到服务端频道。
+func TestDeviceRegisterAcceptsDlKey(t *testing.T) {
+	a, _ := newTestAPI(t)
+
+	// 与 Api.kt register() 的 body 一字不差。
+	rec := registerRaw(t, a, map[string]any{
+		"device_key":  "apk-device-key-1",
+		"name":        "客厅电视",
+		"platform":    "androidtv",
+		"model":       "Xiaomi MiTV-ASTP0",
+		"app_version": "0.1.24",
+		"code":        "",
+		"dl_key":      "3q2+7wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("带 dl_key 的注册被拒：status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var out struct {
+		Code int `json:"code"`
+		Data struct {
+			Token  string `json:"token"`
+			Status string `json:"status"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("解析响应失败: %v body=%s", err, rec.Body.String())
+	}
+	if out.Code != 0 || out.Data.Token == "" {
+		t.Fatalf("注册未成功：%s", rec.Body.String())
+	}
+	if out.Data.Status != "pending" {
+		t.Errorf("未带绑定码时状态应为 pending，实际 %q", out.Data.Status)
+	}
+}
+
+// TestDeviceRegisterStillRejectsUnknownFields 确认没有为了兼容 dl_key 就放宽成
+// 「什么字段都收」：未声明的字段仍然 400，避免"客户端以为改了、服务端没改"藏着。
+func TestDeviceRegisterStillRejectsUnknownFields(t *testing.T) {
+	a, _ := newTestAPI(t)
+
+	rec := registerRaw(t, a, map[string]any{
+		"device_key":  "apk-device-key-2",
+		"platform":    "androidtv",
+		"bogus_field": true,
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("未声明字段应被拒：status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestDeviceRegisterAuditHasNoPlaintextKey 确认审计里不出现 device_key 明文。
 //
 // device_key 是 ANDROID_ID 之类的稳定标识派生出来的，

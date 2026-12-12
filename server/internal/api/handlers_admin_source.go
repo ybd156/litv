@@ -55,6 +55,10 @@ func (a *API) listSources(w http.ResponseWriter, r *http.Request) {
 			"enabled":       s.Enabled,
 			"channel_count": s.ChannelCount,
 			"user_agent":    s.UserAgent,
+			// proxy_mode 是权威字段；proxy_enabled 只为老管理台保留，
+			// 它只能表达 handshake，不能表达 full。
+			"proxy_mode":    s.ProxyMode,
+			"proxy_enabled": s.ProxyEnabled,
 			"created_at":    s.CreatedAt,
 			// K-6：解析条数与库内真数分开，前端文案取 channel_count。
 			"parsed_count": s.ParsedCount,
@@ -86,6 +90,11 @@ func (a *API) createSource(w http.ResponseWriter, r *http.Request) {
 		URL       string `json:"url"`
 		Enabled   bool   `json:"enabled"`
 		UserAgent string `json:"user_agent"`
+		// ProxyMode 三选一："", "handshake", "full"。
+		// 见 store.Source.ProxyMode 的说明——两者代价差一个数量级。
+		ProxyMode string `json:"proxy_mode"`
+		// ProxyEnabled 是老字段，等价于 ProxyMode=="handshake"。
+		ProxyEnabled bool `json:"proxy_enabled"`
 	}
 	if err := decode(r, &body); err != nil {
 		fail(w, http.StatusBadRequest, 1001, "参数错误: "+err.Error())
@@ -101,6 +110,7 @@ func (a *API) createSource(w http.ResponseWriter, r *http.Request) {
 	id, err := a.st.CreateSource(r.Context(), store.Source{
 		Name: body.Name, Type: body.Type, URL: body.URL, Enabled: true,
 		UserAgent: strings.TrimSpace(body.UserAgent),
+		ProxyMode: body.ProxyMode, ProxyEnabled: body.ProxyEnabled,
 	})
 	if err != nil {
 		fail(w, http.StatusInternalServerError, 5001, err.Error())
@@ -112,11 +122,13 @@ func (a *API) createSource(w http.ResponseWriter, r *http.Request) {
 func (a *API) updateSource(w http.ResponseWriter, r *http.Request) {
 	id := pathInt64(r, "id")
 	var body struct {
-		Name      string `json:"name"`
-		Type      string `json:"type"`
-		URL       string `json:"url"`
-		Enabled   bool   `json:"enabled"`
-		UserAgent string `json:"user_agent"`
+		Name         string `json:"name"`
+		Type         string `json:"type"`
+		URL          string `json:"url"`
+		Enabled      bool   `json:"enabled"`
+		UserAgent    string `json:"user_agent"`
+		ProxyMode    string `json:"proxy_mode"`
+		ProxyEnabled bool   `json:"proxy_enabled"`
 	}
 	if err := decode(r, &body); err != nil {
 		fail(w, http.StatusBadRequest, 1001, "参数错误: "+err.Error())
@@ -125,6 +137,7 @@ func (a *API) updateSource(w http.ResponseWriter, r *http.Request) {
 	err := a.st.UpdateSource(r.Context(), store.Source{
 		ID: id, Name: body.Name, Type: body.Type, URL: body.URL, Enabled: body.Enabled,
 		UserAgent: strings.TrimSpace(body.UserAgent),
+		ProxyMode: body.ProxyMode, ProxyEnabled: body.ProxyEnabled,
 	})
 	if err != nil {
 		fail(w, http.StatusInternalServerError, 5001, err.Error())
@@ -266,10 +279,13 @@ func (a *API) fetchAndParse(ctx context.Context, src store.Source) ([]parse.Item
 			typ = parse.Detect(res.Body)
 		}
 	}
-	items, err := parse.Parse(res.Body, typ)
+	// 声明格式可能选错（表单默认就是 m3u）。选错不报错、只静默产出垃圾，
+	// 所以交给 ParseDeclared：内容认出的格式优先于人手选的标签。
+	items, usedType, err := parse.ParseDeclared(res.Body, typ)
 	if err != nil {
 		return nil, err
 	}
+	typ = usedType
 	// TVBox 形态 A 的 lives 指向外部 m3u/txt：这里再抓一层（只跟一层，防循环）。
 	// 这一跳的地址来自远端内容，同样被 DialContext 层的地址策略覆盖。
 	if typ == "tvbox" && len(items) > 0 && allExternal(items) {

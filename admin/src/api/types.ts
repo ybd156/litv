@@ -16,7 +16,11 @@ export interface Me {
   is_admin: boolean
 }
 
-export type SourceType = 'm3u' | 'txt' | 'tvbox' | 'json'
+/**
+ * 源格式。`auto` 让服务端按内容识别——默认就该是这个：
+ * 选错格式不会报错，只会静默解析出一堆「名字等于整行地址」的假频道。
+ */
+export type SourceType = 'auto' | 'm3u' | 'txt' | 'tvbox' | 'json'
 
 /**
  * 源的**拉取结果**状态：封闭三值。
@@ -77,7 +81,22 @@ export interface Source {
    * 是两个数，别混：上游 3000 条也可能只入库 2800 个（去重/过滤）。
    */
   parsed_count?: number
+  /**
+   * 这个源的播放链路走哪一侧。见 `ProxyMode`。
+   */
+  proxy_mode?: ProxyMode
+  /** 老字段，等价于 `proxy_mode === 'handshake'`。 */
+  proxy_enabled?: boolean
 }
+
+/**
+ * 源级播放链路模式。
+ *
+ * - `off`：客户端直连上游。
+ * - `handshake`：只反代播放列表首地址，分片由客户端直连 CDN。
+ * - `full`：清单与分片全部经服务端转发。
+ */
+export type ProxyMode = 'off' | 'handshake' | 'full'
 
 /**
  * 一次「对齐上游」刷新的结果计数。
@@ -125,6 +144,24 @@ export interface SourceInput {
    * 留空 = 用全局默认 UA。
    */
   user_agent?: string
+  /**
+   * 这个源的播放链路走哪一侧。三选一，代价差一个数量级：
+   *
+   * - `off`：客户端直连上游，服务端不参与流量。
+   * - `handshake`：只把播放列表首地址换成 `/px/`，服务端带 UA 去取清单；
+   *   清单里的分片地址由客户端解析后**直连 CDN**。NAS 只承担清单那一跳。
+   * - `full`：清单与分片全部经 `/live/{id}/…` 由服务端转发，
+   *   源站流量与带宽全落在 NAS 上。
+   *
+   * 早先只有一个布尔开关，把后两者混成「走服务端反代」，
+   * 界面写「流量全走服务端」而实际只反代首地址，已拆开。
+   */
+  proxy_mode?: ProxyMode
+  /**
+   * 老字段，等价于 `proxy_mode === 'handshake'`。
+   * 服务端仍读写它，但新代码以 `proxy_mode` 为准。
+   */
+  proxy_enabled?: boolean
 }
 
 /** 源预览里的一条（不落库） */

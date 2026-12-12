@@ -438,13 +438,22 @@ final class ChannelStore {
     private static func attr(_ head: String, _ key: String) -> String {
         var rest = Substring(head)
         while let eq = rest.firstIndex(of: "=") {
-            let name = rest[..<eq].trimmingCharacters(in: .whitespaces)
+            // 只取 `=` 前**最后一个空白分隔的词**。
+            // 以前这里是整段 `trimmingCharacters(.whitespaces)`：`head` 的
+            // 开头是 `#EXTINF:-1`，于是第一个属性的名字被算成
+            // `#EXTINF:-1 tvg-id`，永远比不中 `tvg-id`——
+            // M3U 源的第一个属性（通常正是 tvg-id）一律解析成空串，
+            // EPG 匹配整批失效，而 `group-title` 因为在第二个属性位置才侥幸正常。
+            let name = rest[..<eq]
+                .split(whereSeparator: { $0 == " " || $0 == "\t" })
+                .last
+                .map { $0.lowercased() } ?? ""
             var after = rest[rest.index(after: eq)...]
             guard after.hasPrefix("\"") else { rest = after; continue }
             after = after.dropFirst()
             guard let close = after.firstIndex(of: "\"") else { break }
             let value = String(after[..<close])
-            if name.lowercased() == key { return value }
+            if name == key { return value }
             rest = after[after.index(after: close)...]
         }
         return ""

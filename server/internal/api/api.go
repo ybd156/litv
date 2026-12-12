@@ -429,6 +429,7 @@ func (a *API) Handler(viaGateway bool) http.Handler {
 		// 批量把外链台标抓成本地文件（异步 + 单飞），进度走 GET 同一个端点
 		pr.Post("/api/v1/logos/cache", a.startLogoCache)
 		pr.Get("/api/v1/logos/cache", a.logoCacheProgress)
+		pr.Post("/api/v1/logos/backfill", a.backfillLogos)
 		// 台标管理页：按状态筛台标清单，支持只缓存选中的频道。
 		pr.Get("/api/v1/logos", a.listLogoChannels)
 		// 运行日志（内存环，重启即清空）。

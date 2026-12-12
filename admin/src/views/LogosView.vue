@@ -129,6 +129,39 @@ async function cacheOne(row: logosApi.LogoItem): Promise<void> {
   }
 }
 
+/**
+ * 按频道名从其它源补齐空台标。
+ *
+ * 为什么需要它：TXT 源是「名称,地址」两列，格式里没有台标字段，
+ * 导入后整批是空的；而同一个台在 m3u 源里带 tvg-logo。
+ * 服务端只填空值，不会覆盖已经手动上传或缓存过的台标。
+ */
+async function backfill(): Promise<void> {
+  busy.value = true
+  try {
+    // library=true：跨源继承之后，再按频道名去公共台标库探测一轮。
+    // 卫视、地方台在 m3u 源里常常没有对应项，只能靠这一步。
+    const st = await logosApi.backfillLogos({ library: true })
+    const total = st.filled + st.library_filled
+    if (total > 0) {
+      const parts: string[] = []
+      if (st.filled > 0) parts.push(`${st.filled} 个从其它源继承`)
+      if (st.library_filled > 0) parts.push(`${st.library_filled} 个从台标库补上`)
+      const tail = st.unmatched > 0 ? `，还有 ${st.unmatched} 个找不到` : ''
+      toast.success(`按名补全：${parts.join('、')}${tail}`)
+      await load()
+    } else if (st.scanned === 0) {
+      toast.info('没有空台标需要补')
+    } else {
+      toast.warning(`检查了 ${st.scanned} 个空台标，别的源和台标库里都没有，一个也没补上`)
+    }
+  } catch (e) {
+    toast.error(toErrorMessage(e))
+  } finally {
+    busy.value = false
+  }
+}
+
 function kindTag(kind: logosApi.LogoItem['kind']): { text: string; type: 'default' | 'warning' | 'success' } {
   switch (kind) {
     case 'local':
@@ -276,6 +309,9 @@ onUnmounted(() => window.clearInterval(poll))
         @click="cacheSelected"
       >
         缓存选中（{{ selected.length }}）
+      </NButton>
+      <NButton size="small" secondary :disabled="!canWrite || running" :loading="busy" @click="backfill">
+        按名补全
       </NButton>
       <NButton size="small" secondary :disabled="!canWrite || running" :loading="busy" @click="cacheAll">
         缓存全部外链

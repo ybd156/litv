@@ -244,3 +244,51 @@ func decodeLogoCacheIDs(r *http.Request) []int64 {
 	}
 	return out
 }
+
+// backfillLogos 用其它源已有的台标，按规范化频道名补齐空台标。
+//
+// 典型场景：TXT 源是 `名称,地址` 两列，格式里根本没有台标字段，
+// 而同一个台在 m3u 源里带 tvg-logo——把后者复用过来即可。
+//
+// 同步执行而不是异步：全库几百条，一次事务就完事；
+// 开成后台任务反而要再造一套进度轮询，收益为零。
+// 请求体可选 {"source_id":N}，省略或 0 表示全库。
+func (a *API) backfillLogos(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		SourceID int64 `json:"source_id"`
+		// Library=true 时，跨源继承之后还会去公共台标库按名探测一轮。
+		// 默认关闭：探测要发几百个 HEAD，用户只想要"从别的源抄一下"时不该等这个。
+		Library bool `json:"library"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+		if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+			if jerr := json.Unmarshal(raw, &body); jerr != nil {
+				slog.Warn("台标补全：请求体解析失败，按全库执行", "err", jerr)
+				body.SourceID = 0
+			}
+		}
+	}
+	if body.SourceID < 0 {
+		body.SourceID = 0
+	}
+
+	st, err := a.st.BackfillLogos(r.Context(), body.SourceID)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, 5001, "补全台标失败："+err.Error())
+		return
+	}
+
+	resp := map[string]any{
+		"scanned":        st.Scanned,
+		"filled":         st.Filled,
+		"unmatched":      st.Unmatched,
+		"library_filled": 0,
+	}
+	if body.Library {
+		resp["library_filled"] = a.backfillFromLibrary(r.Context(), body.SourceID)
+	}
+	slog.Info("台标补全完成", "source_id", body.SourceID, "scanned", st.Scanned,
+		"filled", st.Filled, "unmatched", st.Unmatched, "library", body.Library)
+	ok(w, resp)
+}

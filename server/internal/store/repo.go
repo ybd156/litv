@@ -1074,6 +1074,12 @@ func (s *Store) ImportChannels(ctx context.Context, sourceID int64, items []Chan
 		_ = derr
 	}
 
+	// ---------- 5) 空台标按名回填 ----------
+	//
+	// TXT 源（`名称,地址` 两列）本身没有台标字段，导入后整批是空的。
+	// 这里用其它源已有的台标按规范化名补一次，失败不阻塞导入。
+	_, _ = s.BackfillLogos(ctx, sourceID)
+
 	return stats, nil
 }
 

@@ -151,6 +151,7 @@
 | `PUT` | `/api/v1/devices/{id}/config` | `a.setDeviceConfig` | [api.go:388](../../server/internal/api/api.go#L388) |
 | `POST` | `/api/v1/logos/cache` | `a.startLogoCache` | [api.go:391](../../server/internal/api/api.go#L391) |
 | `GET` | `/api/v1/logos/cache` | `a.logoCacheProgress` | [api.go:392](../../server/internal/api/api.go#L392) |
+| `POST` | `/api/v1/logos/backfill` | `a.backfillLogos` | [api.go:432](../../server/internal/api/api.go#L432) |
 | `POST` | `/api/v1/channels/{id}/logo` | `a.uploadLogo` | [api.go:391](../../server/internal/api/api.go#L391) |
 | `DELETE` | `/api/v1/channels/{id}/logo` | `a.deleteLogo` | [api.go:392](../../server/internal/api/api.go#L392) |
 | `POST` | `/api/v1/auth/logout-all` | `a.revokeAdminSessions` | [api.go:396](../../server/internal/api/api.go#L396) |

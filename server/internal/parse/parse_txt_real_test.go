@@ -74,3 +74,27 @@ func TestParseTXTSkipsNameOnlyLines(t *testing.T) {
 		t.Fatalf("无地址的行应被跳过，实际 %+v", items)
 	}
 }
+
+// 源里常有一行 `更新时间,https://…/time.mp4`，名字是时间戳。
+// 它不是一个台，导进来只会在频道列表里多一行垃圾。
+func TestParseTXTSkipsTimestampRows(t *testing.T) {
+	raw := "央视频道,#genre#\n" +
+		"CCTV1,http://h/1.m3u8\n" +
+		"更新时间,#genre#\n" +
+		"2026-10-10 08:04:02,https://taoitv.com/time.mp4\n"
+	items := ParseTXT(raw)
+	if len(items) != 1 {
+		t.Fatalf("时间戳行应被跳过，实际 %d 条: %+v", len(items), items)
+	}
+	if items[0].Name != "CCTV1" {
+		t.Errorf("应只留下 CCTV1，实际 %q", items[0].Name)
+	}
+}
+
+// 名字本身长得像日期但不是纯时间戳时，不能误杀（比如带「重播」后缀）。
+func TestParseTXTKeepsDateLikeChannelNames(t *testing.T) {
+	items := ParseTXT("央视频道,#genre#\n2026-10-10 重播,http://h/2.m3u8\n")
+	if len(items) != 1 {
+		t.Fatalf("带后缀的名字不该被当成时间戳，实际 %d 条", len(items))
+	}
+}

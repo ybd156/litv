@@ -20,6 +20,7 @@ export interface LogoCacheStatus {
 /** 台标管理页的一行（服务端 store.LogoItem）。 */
 export interface LogoItem {
   channel_id: number
+  source_id: number
   name: string
   group: string
   /** 原始值：可能是外链、/logo/{id}、或空 */
@@ -63,4 +64,43 @@ export function startLogoCache(ids?: number[]): Promise<{ status: string }> {
 /** 读进度：`running=false` 就是这一轮结束了。 */
 export function logoCacheStatus(): Promise<LogoCacheStatus> {
   return http.get<LogoCacheStatus>('logos/cache', undefined, { silent: true })
+}
+
+/**
+ * 按频道名从其它源补齐空台标（服务端 store.BackfillLogos）。
+ *
+ * 典型场景：TXT 源只有「名称,地址」两列，格式里没有台标字段，
+ * 导入后整批是空的；而同一个台在 m3u 源里带 tvg-logo。
+ *
+ * 只填空值，绝不覆盖已有台标。sourceId 省略 = 全库。
+ */
+export interface LogoBackfillStats {
+  /** 参与检查的空台标频道数 */
+  scanned: number
+  /** 本次从「其它源同名台」继承过来的条数 */
+  filled: number
+  /** 空台标、且任何源都没有同名台标的条数 */
+  unmatched: number
+  /** 本次从公共台标库补上的条数（未请求 library 时恒为 0） */
+  library_filled: number
+}
+
+/**
+ * 触发一次按名补全。
+ *
+ * library=true 时，跨源继承之后还会按频道名去公共台标库探测一轮——
+ * 那一步要发几百个 HEAD 请求，所以默认关闭，由调用方显式打开。
+ */
+export function backfillLogos(opts?: {
+  sourceId?: number
+  library?: boolean
+}): Promise<LogoBackfillStats> {
+  const body: Record<string, unknown> = {}
+  if (opts?.sourceId && opts.sourceId > 0) body.source_id = opts.sourceId
+  if (opts?.library) body.library = true
+  return http.post<LogoBackfillStats>(
+    'logos/backfill',
+    Object.keys(body).length > 0 ? body : undefined,
+    { silent: true },
+  )
 }

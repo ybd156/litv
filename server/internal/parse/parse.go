@@ -253,6 +253,11 @@ func ParseTXT(text string) []Item {
 		if url == "" {
 			continue
 		}
+		// 元数据行：有的源把「更新时间,https://…/time.mp4」也写进列表，
+		// 名字是 `2026-10-10 08:04:02`。它不是一个台，导进来只会在列表里多一行垃圾。
+		if isTimestampName(name) {
+			continue
+		}
 		items = append(items, Item{
 			Name:  cleanName(name),
 			Group: group,
@@ -260,6 +265,14 @@ func ParseTXT(text string) []Item {
 		})
 	}
 	return dedupe(items)
+}
+
+// timestampNameRe 匹配被误当成频道名的日期时间。
+var timestampNameRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$`)
+
+// isTimestampName 判断这个名字是不是一行时间戳而不是频道名。
+func isTimestampName(s string) bool {
+	return timestampNameRe.MatchString(strings.TrimSpace(s))
 }
 
 // splitNameURL 把 `名字,地址` 拆开。

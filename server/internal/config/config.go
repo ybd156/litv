@@ -32,6 +32,7 @@ type Config struct {
 	Alert     Alert     `yaml:"alert"`
 	DLNA      DLNA      `yaml:"dlna"`
 	Log       Log       `yaml:"log"`
+	Logo      Logo      `yaml:"logo"`
 
 	// 以下字段不写进 YAML，只用于运行期协作。
 	//
@@ -226,6 +227,19 @@ type Log struct {
 	MaxMB int    `yaml:"max_mb"`
 }
 
+// Logo 台标配置。
+type Logo struct {
+	// LibraryURLs 公共台标库的地址模板，`%s` 处填 percent-encode 后的频道名。
+	//
+	// 按顺序探测，第一个命中就用；命中判据是 200 + Content-Type 为 image/*。
+	// 顺序有意义：CCSH/IPTV 覆盖面最广（央视、卫视、地方台共 1000+ 张），
+	// mursor1985/epg 是项目自带源一直在用的那个，放在后面兜底。
+	// 留空则用 Default() 里那份内置列表。
+	LibraryURLs []string `yaml:"library_urls"`
+	// AutoRefresh 每天自动给空台标补一次。
+	AutoRefresh bool `yaml:"auto_refresh"`
+}
+
 // Default 返回一份可直接运行的默认配置。
 func Default() *Config {
 	return &Config{
@@ -297,6 +311,16 @@ func Default() *Config {
 		Alert:  Alert{Enabled: false, MinIntervalMin: 30},
 		DLNA:   DLNA{Enabled: false, FriendlyName: "LITV 直播"},
 		Log:    Log{Level: "info", MaxMB: 10},
+		Logo: Logo{
+			AutoRefresh: true,
+			// `-名称.png` 那一批是 CCSH/IPTV 里央视那组的历史命名，两个模板都试，
+			// 不存在的那个会被 Content-Type 判断挡掉，不会写进库。
+			LibraryURLs: []string{
+				"https://cdn.jsdelivr.net/gh/CCSH/IPTV@main/logo/%s.png",
+				"https://cdn.jsdelivr.net/gh/CCSH/IPTV@main/logo/-%s.png",
+				"https://cdn.jsdelivr.net/gh/mursor1985/epg/logo/%s.png",
+			},
+		},
 	}
 }
 

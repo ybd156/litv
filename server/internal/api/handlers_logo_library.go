@@ -13,14 +13,19 @@ import (
 	"github.com/litv/litv/server/internal/store"
 )
 
-// logoLibraryBase 是公共台标库的地址模板，`%s` 处填 percent-encode 后的频道名。
+// defaultLogoLibraryURLs 内置的公共台标库，配置里 `logo.library_urls` 为空时用它。
 //
-// 为什么是这个库：项目自带 m3u 源里已有 64 个台标来自它
-// （`https://cdn.jsdelivr.net/gh/mursor1985/epg/logo/<频道名>.png`），
-// 所以它是**既有的事实来源**，不是本轮新引入的外部依赖。
+// 两个来源，顺序有讲究：
+//   - CCSH/IPTV 的 logo 目录有 1000+ 张，文件名就是频道名，覆盖央视、卫视、
+//     地方台；其中央视那批历史命名带 `-` 前缀（`-CCTV1.png`），所以两个模板都试。
+//   - mursor1985/epg 是项目自带 m3u 源一直在用的那个，放后面兜底。
 //
 // 用 var 而不是 const：测试要把它指向 httptest，否则单测会去打公网。
-var logoLibraryBase = "https://cdn.jsdelivr.net/gh/mursor1985/epg/logo/%s.png"
+var defaultLogoLibraryURLs = []string{
+	"https://cdn.jsdelivr.net/gh/CCSH/IPTV@main/logo/%s.png",
+	"https://cdn.jsdelivr.net/gh/CCSH/IPTV@main/logo/-%s.png",
+	"https://cdn.jsdelivr.net/gh/mursor1985/epg/logo/%s.png",
+}
 
 const (
 	// logoLibraryWorkers 并发探测数。jsdelivr 是 CDN，6 路足够快又不会触发限流。
@@ -35,17 +40,35 @@ const (
 	logoLibraryMaxPerRun = 600
 )
 
-// probeLibraryLogo 探测公共库里有没有这个台的图，有就返回完整地址。
-//
-// 只认 200 + `image/*`：jsdelivr 找不到文件时返回 404 且 Content-Type 是
-// text/plain，把那个地址写进库会让电视显示裂图，比没有台标更难看。
+// logoLibraryURLs 返回当前生效的台标库列表：配置优先，空则用内置。
+func (a *API) logoLibraryURLs() []string {
+	if urls := a.conf().Logo.LibraryURLs; len(urls) > 0 {
+		return urls
+	}
+	return defaultLogoLibraryURLs
+}
+
+// probeLibraryLogo 按配置顺序探测各公共库，返回第一个命中的完整地址。
 func (a *API) probeLibraryLogo(ctx context.Context, name string) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return ""
 	}
-	u := fmt.Sprintf(logoLibraryBase, url.PathEscape(name))
+	esc := url.PathEscape(name)
+	for _, tpl := range a.logoLibraryURLs() {
+		if u := a.probeLogoURL(ctx, fmt.Sprintf(tpl, esc)); u != "" {
+			return u
+		}
+	}
+	return ""
+}
 
+// probeLogoURL 探测单个地址是不是一张图。
+//
+// 只认 200 + `image/*`：jsdelivr 找不到文件时会返回 200 的纯文本
+// （"Couldn't find ..."）而不是 404，只判状态码就会把文本地址写进库，
+// 电视上表现为裂图——比没有台标更难看，也更难查。
+func (a *API) probeLogoURL(ctx context.Context, u string) string {
 	reqCtx, cancel := context.WithTimeout(ctx, logoLibraryTimeout)
 	defer cancel()
 

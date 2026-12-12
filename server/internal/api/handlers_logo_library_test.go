@@ -33,9 +33,9 @@ func TestProbeLibraryLogoAcceptsImageOnly(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	old := logoLibraryBase
-	logoLibraryBase = srv.URL + "/%s.png"
-	t.Cleanup(func() { logoLibraryBase = old })
+	old := a.conf().Logo.LibraryURLs
+	a.conf().Logo.LibraryURLs = []string{srv.URL + "/%s.png"}
+	t.Cleanup(func() { a.conf().Logo.LibraryURLs = old })
 
 	ctx := context.Background()
 	if got := a.probeLibraryLogo(ctx, "ok"); !strings.HasSuffix(got, "/ok.png") {
@@ -66,9 +66,9 @@ func TestBackfillFromLibraryFillsEmptyOnly(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	old := logoLibraryBase
-	logoLibraryBase = srv.URL + "/%s.png"
-	t.Cleanup(func() { logoLibraryBase = old })
+	old := a.conf().Logo.LibraryURLs
+	a.conf().Logo.LibraryURLs = []string{srv.URL + "/%s.png"}
+	t.Cleanup(func() { a.conf().Logo.LibraryURLs = old })
 
 	mk := func(name, logoURL string) int64 {
 		t.Helper()
@@ -99,5 +99,49 @@ func TestBackfillFromLibraryFillsEmptyOnly(t *testing.T) {
 	}
 	if ch, _ := a.st.GetChannel(ctx, hasID); ch.Logo != "https://cdn.example/x.png" {
 		t.Errorf("已有台标被覆盖成 %q", ch.Logo)
+	}
+}
+
+// 多个库按顺序试：第一个库里没有、第二个库里有，要能命中第二个。
+//
+// 这是「台标源可配多个」的核心行为——单一来源总会有覆盖不到的名字。
+func TestProbeLibraryLogoFallsThroughToNextLibrary(t *testing.T) {
+	a, _ := newTestAPI(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/two/") {
+			w.Header().Set("Content-Type", "image/png")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	old := a.conf().Logo.LibraryURLs
+	a.conf().Logo.LibraryURLs = []string{srv.URL + "/one/%s.png", srv.URL + "/two/%s.png"}
+	t.Cleanup(func() { a.conf().Logo.LibraryURLs = old })
+
+	got := a.probeLibraryLogo(context.Background(), "CCTV1")
+	want := srv.URL + "/two/" + url.PathEscape("CCTV1") + ".png"
+	if got != want {
+		t.Errorf("应回落到第二个库 %q，实际 %q", want, got)
+	}
+}
+
+// 配置里把 library_urls 清空时不能什么都不探，要回落到内置列表。
+func TestLogoLibraryURLsFallsBackToBuiltin(t *testing.T) {
+	a, _ := newTestAPI(t)
+
+	old := a.conf().Logo.LibraryURLs
+	a.conf().Logo.LibraryURLs = nil
+	t.Cleanup(func() { a.conf().Logo.LibraryURLs = old })
+
+	got := a.logoLibraryURLs()
+	if len(got) == 0 {
+		t.Fatal("配置为空时应回落到内置列表")
+	}
+	if !strings.Contains(got[0], "CCSH/IPTV") {
+		t.Errorf("内置首选应是 CCSH/IPTV，实际 %q", got[0])
 	}
 }

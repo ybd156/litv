@@ -488,6 +488,10 @@ func main() {
 	// 与 EPG 定时是两件事：这里刷的是**源清单**（频道/线路），不是节目单。
 	a.StartSourceAutoRefresh(ctx)
 
+	// 台标自动补全：每天一次，只给空台标去公共库按名探测。
+	// 关掉它改 config.yaml 的 logo.auto_refresh，或者把 library_urls 清空。
+	a.StartLogoAutoRefresh(ctx)
+
 	// 通知 cmd/main：服务已就绪（它靠这个判断 start 是否成功）
 	slog.Info("LITV 启动完成", "version", version, "port", cfg.Server.Port)
 

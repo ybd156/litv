@@ -1,1 +1,0 @@
-import{a as f}from"./index-5sknSZMz.js";import{r as e}from"./vendor-BA1dc0l-.js";function v(o){const t=e(null),r=e(!1),a=e(""),l=e(!1);async function s(u=!1){r.value=!0,u||(a.value="");try{t.value=await o(),l.value=!0,a.value=""}catch(n){a.value=f(n)}finally{r.value=!1}}return{data:t,loading:r,error:a,loaded:l,run:s}}export{v as u};

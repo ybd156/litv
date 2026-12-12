@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { NButton, NForm, NFormItem, NInput, NModal, NSelect, NSpace, NSwitch } from 'naive-ui'
+import { NButton, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NSpace, NSwitch } from 'naive-ui'
 import * as sourcesApi from '@/api/modules/sources'
 import type { ProxyMode, Source, SourceInput, SourceType } from '@/api/types'
 import { toErrorMessage } from '@/api/errors'
@@ -26,6 +26,29 @@ const form = reactive<SourceInput>({
 const errors = reactive<{ name: string; url: string }>({ name: '', url: '' })
 
 const isEdit = computed(() => Boolean(props.source?.id))
+
+/**
+ * 「自动刷新」对外是开关，落地仍是 refresh_interval_min 的分钟数。
+ *
+ * 为什么是开关而不是裸数字框：用户的心智是"这个源要不要自己更新"，
+ * 不是"填一个 cron 间隔"。直接给数字输入，0 和空白看起来一样，
+ * 而且截图里那个 NInputNumber 因为漏了 import 根本没渲染出来——
+ * 页面上只剩一句说明，看起来像功能没做。
+ *
+ * 关掉后记住上次的间隔：再打开时不用重新填，默认 30 分钟。
+ */
+const lastRefreshMin = ref(30)
+const autoRefresh = computed(() => (form.refresh_interval_min ?? 0) > 0)
+function toggleAutoRefresh(on: boolean): void {
+  // 输入框允许清空，清空后值是 undefined/null，一律按 0 处理。
+  const cur = form.refresh_interval_min ?? 0
+  if (on) {
+    form.refresh_interval_min = lastRefreshMin.value > 0 ? lastRefreshMin.value : 30
+  } else {
+    if (cur > 0) lastRefreshMin.value = cur
+    form.refresh_interval_min = 0
+  }
+}
 
 /** 常见 UA 预设：源站校验 UA 时，先试这几个基本就够 */
 const uaPresets: Array<{ label: string; value: string }> = [
@@ -103,6 +126,7 @@ watch(
     // 新服务端以 proxy_mode 为准。两边都给，升级期间都不会丢设置。
     form.proxy_enabled = form.proxy_mode === 'handshake'
     form.refresh_interval_min = s?.refresh_interval_min ?? 0
+    if (form.refresh_interval_min > 0) lastRefreshMin.value = form.refresh_interval_min
   },
 )
 
@@ -206,18 +230,26 @@ function close(): void {
       </NFormItem>
 
       <NFormItem label="自动刷新">
-        <NInputNumber
-          v-model:value="form.refresh_interval_min"
-          :min="0"
-          :max="10080"
-          :step="30"
-          style="width: 200px"
-        >
-          <template #suffix>分钟</template>
-        </NInputNumber>
+        <NSpace align="center" :size="10">
+          <NSwitch :value="autoRefresh" @update:value="toggleAutoRefresh" />
+          <span class="tip">
+            {{ autoRefresh ? '到点自动重抓' : '关闭：只在你点「刷新」时拉取' }}
+          </span>
+        </NSpace>
+        <NSpace v-if="autoRefresh" align="center" :size="10" style="margin-top: 8px">
+          <NInputNumber
+            v-model:value="form.refresh_interval_min"
+            :min="1"
+            :max="10080"
+            :step="30"
+            style="width: 180px"
+          >
+            <template #suffix>分钟</template>
+          </NInputNumber>
+          <span class="tip">建议：官方源 30~60，聚合源 1440（一天一次）</span>
+        </NSpace>
         <p class="tip">
-          0 = 只在你点「刷新」时拉取。大于 0 时服务端每分钟检查一次，到点自动重抓。
-          不同源更新频率差很多：官方源可以 30~60，聚合源一天一次就够。
+          服务端每分钟检查一次，到点就把该源重抓一遍；抓完仍会按下发规则合并重复频道。
         </p>
       </NFormItem>
 

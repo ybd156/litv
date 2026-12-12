@@ -141,18 +141,35 @@ function kindTag(kind: logosApi.LogoItem['kind']): { text: string; type: 'defaul
 }
 
 const columns = computed<DataTableColumns<logosApi.LogoItem>>(() => [
-  { type: 'selection' },
+  { type: 'selection', width: 36 },
   {
     title: '台标',
     key: 'logo',
-    width: 76,
+    width: 92,
+    // ★ 样式必须内联：NDataTable 的 render 生成的节点不带 scoped 的 data-v 属性，
+    // 写在 <style scoped> 里的 .thumb 选择器对它们不生效，图片会按原始尺寸铺满
+    // 整行（一张二维码能撑到 300px 高，整个表格跟着变形）。
     render: (row) =>
       h(
         'div',
-        { class: 'thumb-cell' },
+        { style: 'display:flex;align-items:center;justify-content:center;height:28px' },
         row.logo
-          ? h('img', { src: row.logo, alt: row.name, class: 'thumb' })
-          : h('span', { class: 'thumb fallback' }, row.name.slice(0, 1)),
+          ? h('img', {
+              src: row.logo,
+              alt: row.name,
+              style:
+                'height:28px;width:auto;max-width:84px;object-fit:contain;border-radius:3px;' +
+                'background:rgba(255,255,255,0.04);display:block',
+            })
+          : h(
+              'span',
+              {
+                style:
+                  'display:inline-flex;align-items:center;justify-content:center;width:44px;height:28px;' +
+                  'font-size:12px;color:#6f8593;border-radius:3px;background:rgba(255,255,255,0.04)',
+              },
+              row.name.slice(0, 1),
+            ),
       ),
   },
   {
@@ -341,24 +358,6 @@ onUnmounted(() => window.clearInterval(poll))
 .pager {
   display: flex;
   justify-content: flex-end;
-}
-.thumb-cell {
-  display: flex;
-  align-items: center;
-}
-.thumb {
-  width: 44px;
-  height: 26px;
-  object-fit: contain;
-  border-radius: 3px;
-  background: rgba(255, 255, 255, 0.04);
-}
-.thumb.fallback {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  color: #6f8593;
 }
 .muted {
   color: #6f8593;

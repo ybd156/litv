@@ -1,0 +1,1 @@
+import{h as o}from"./index-B2DJokdk.js";function n(t){return o.get("logos",t,{silent:!0})}function r(t){const e=t&&t.length>0?{ids:t}:void 0;return o.post("logos/cache",e,{silent:!0})}function a(){return o.get("logos/cache",void 0,{silent:!0})}export{n as a,a as l,r as s};

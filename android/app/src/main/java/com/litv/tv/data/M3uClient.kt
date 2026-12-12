@@ -33,18 +33,6 @@ object M3uClient {
      */
     private const val CACHE_FORMAT = 6
 
-    /** 临时诊断：打印前几条没取到 tvg-id 的 EXTINF 原文 */
-    private var dbgLines = 0
-    private var dbgBuild = 0
-
-    /**
-     * 日志出口。单测（纯 JVM，不开 `unitTests.isReturnDefaultValues`）里
-     * `android.util.Log` 会抛 "Method ... not mocked"，解析路径上任何一句
-     * 日志都会把测试变成假红。测试把它置空即可，生产默认走 Log。
-     */
-    internal var logInfo: (String) -> Unit = { Log.i(TAG, it) }
-    internal var logWarn: (String) -> Unit = { Log.w(TAG, it) }
-
     data class Parsed(
         val version: String,
         val channels: List<Channel>,
@@ -367,10 +355,6 @@ object M3uClient {
                 val head = if (comma > 0) line.substring(0, comma) else line
                 name = if (comma > 0) line.substring(comma + 1).trim() else ""
                 tvgId = attr(head, "tvg-id")
-                if (tvgId.isEmpty() && dbgLines < 3) {
-                    dbgLines++
-                    logWarn("EXTINF 没取到 tvg-id，原文=" + head.take(160))
-                }
                 logo = attr(head, "tvg-logo")
                 group = attr(head, "group-title")
                 ua = ""
@@ -491,10 +475,6 @@ object M3uClient {
             epgId = tvgId,
             enabled = true,
         )
-        if (dbgBuild < 3) {
-            dbgBuild++
-            logInfo("构造 tvgId='${merged[key]?.tvgId}' epgId='${merged[key]?.epgId}' name='$name'")
-        }
         urlById[id] = url
         // 频道自己没写 #EXTVLCOPT 时，用**源级别**的 UA/Referer 兜底。
         // 源的 UA 配在管理台的 sources 里，只用在"拉 m3u"上一次是不够的：

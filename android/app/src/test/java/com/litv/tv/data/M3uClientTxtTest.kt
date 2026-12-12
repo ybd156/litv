@@ -3,7 +3,6 @@ package com.litv.tv.data
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.Test
 
 /**
@@ -17,13 +16,6 @@ import org.junit.Test
  * 不碰内部键名与解析细节。
  */
 class M3uClientTxtTest {
-
-    @Before
-    fun quietLogs() {
-        // 纯 JVM 单测里 android.util.Log 未实现，会抛 "Method ... not mocked"
-        M3uClient.logInfo = {}
-        M3uClient.logWarn = {}
-    }
 
     private class Parsed(
         val merged: MutableMap<String, Channel>,

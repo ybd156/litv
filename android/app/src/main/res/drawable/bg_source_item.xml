@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  源列（最左列）专用的行背景。
+
+  为什么要跟分组列分开：四列模式下源列和分组列**各有一个选中项**，
+  两列都用同一个青色/蓝色实底时，屏幕上同时出现两个大色块，
+  用户看不出「我选的源」和「我选的分组」哪个是哪个（真机截图反馈）。
+
+  所以这里刻意做成「半透明青底 + 2dp 青边」：
+  分组列仍是亮蓝实底 + 白边，两列一眼能分开。
+-->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_selected="true">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/accent_soft" />
+            <corners android:radius="8dp" />
+            <stroke android:width="2dp" android:color="@color/accent" />
+        </shape>
+    </item>
+    <item android:state_focused="true">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/bg_card" />
+            <corners android:radius="8dp" />
+            <stroke android:width="3dp" android:color="@color/focus_stroke" />
+        </shape>
+    </item>
+    <item android:state_pressed="true">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/accent_dim" />
+            <corners android:radius="8dp" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/bg_card" />
+            <corners android:radius="8dp" />
+        </shape>
+    </item>
+</selector>

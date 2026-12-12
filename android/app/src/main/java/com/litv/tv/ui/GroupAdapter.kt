@@ -19,6 +19,18 @@ class GroupAdapter : RecyclerView.Adapter<GroupAdapter.VH>() {
     private val items = ArrayList<Row>()
     private var selected = 0
 
+    /**
+     * 源列专用：选中态用「半透明青底 + 细青边」，不跟分组列抢同一个实底。
+     *
+     * 四列模式下两列各有一个选中项，都用亮蓝实底时屏幕上两个大色块，
+     * 看不出哪个是源、哪个是分组（真机截图反馈）。
+     */
+    var subtleSelected: Boolean = false
+        set(value) {
+            field = value
+            notifyDataSetChanged()
+        }
+
     var onPick: ((String?) -> Unit)? = null
 
     fun submit(rows: List<Row>, selectedName: String?) {
@@ -37,6 +49,9 @@ class GroupAdapter : RecyclerView.Adapter<GroupAdapter.VH>() {
 
     override fun onBindViewHolder(holder: VH, position: Int) {
         val row = items[position]
+        holder.itemView.setBackgroundResource(
+            if (subtleSelected) R.drawable.bg_source_item else R.drawable.bg_focusable
+        )
         holder.name.text = row.name
         holder.count.text = if (row.count > 0) row.count.toString() else ""
         // 选中 = 实底（bg_focusable 的 state_selected），焦点 = 描边。

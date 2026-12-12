@@ -1006,14 +1006,27 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
                 applyBootstrap(b)
             }
         }
-        if (channels.isEmpty()) {
-            setSplashStage("正在连接服务器…")
+        // 缓存里的 sources 可能不全（老版本只下发过部分源），所以不能只看
+        // srcNames 是否为空——那样源 2、源 3 会一直显示成「源 2」「源 3」。
+        // 判据改成：频道里出现过的 sourceId，只要有一个没有名字就补拉一次。
+        val missingSrcName = channels.asSequence()
+            .map { it.sourceId }
+            .filter { it > 0 }
+            .distinct()
+            .any { !srcNames.containsKey(it) }
+        if (channels.isEmpty() || missingSrcName) {
+            if (channels.isEmpty()) setSplashStage("正在连接服务器…")
             app.api.bootstrap(onOk = { b ->
+                Log.i(TAG, "bootstrap 完成: 频道=${b.channels.size} 源=${b.sources.size}")
                 // 写缓存：不写的话下次冷启动还要等一次网络 bootstrap
                 // （实测那是启动耗时里最大的 6.8 秒）
                 runCatching { app.prefs.cachedBootstrap = Gson().toJson(b) }
                 applyBootstrap(b)
-            }, onErr = {})
+            }, onErr = { e ->
+                // 以前这里是空 lambda：解析失败、401、网络错全静默，
+                // 于是界面一直用缓存，源名永远停在旧值也查不出原因。
+                Log.w(TAG, "bootstrap 失败: $e")
+            })
         }
         panelAdapter = ChannelAdapter(
             logoMaxPx = app.tier.logoMaxPx,
@@ -1048,6 +1061,8 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
         srcList = findViewById(R.id.srcList)
         srcList.layoutManager = LinearLayoutManager(this)
         srcList.adapter = srcAdapter
+        // 源列用淡底选中态：分组列是亮蓝实底，两列同时高亮时不会混成一个。
+        srcAdapter.subtleSelected = true
         srcAdapter.onPick = { name -> onPickSource(name) }
 
         // 左侧分类列表
@@ -1326,6 +1341,14 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
         serverVersion = b.server.version
         lastListRefreshAt = System.currentTimeMillis()
         allChannels = withBuiltin(b.channels)
+        // 源列按「每个源一行」显示：bootstrap 会下发 sources（id + 名称）。
+        // 以前只分「自建源 / 内置源」两档，家里加到三个源之后没法单独看某一个。
+        // 不清空：网络失败时缓存里已有的源名还能继续用
+        b.sources.forEach { srcNames[it.id] = it.name }
+        // 源名变了就要重刷源列。refreshSourceList 只挂在 refreshCategories 末尾，
+        // 而 applyBootstrap 不走那条路——网络 bootstrap 回来后源列会一直停在
+        // 缓存里那份（源 2、源 3 显示成兜底名）。
+        refreshSourceList()
         favoriteIds.clear()
         favoriteIds.addAll(b.favorites)
         // 当前节目：列表行右边显示"正在播什么"，数据本来就在响应里
@@ -1463,24 +1486,29 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
 
     /** 源列当前应显示的名字（用于适配器选中态）。 */
     private fun sourceLabel(src: Long): String = when {
-        src == SRC_SELF -> "自建源"
-        src == com.litv.tv.data.YspClient.SOURCE_ID -> "内置源"
         src == 0L -> "全部源"
-        else -> srcNames[src] ?: "全部源"
+        src == com.litv.tv.data.YspClient.SOURCE_ID -> "内置源"
+        else -> srcNames[src] ?: "源 $src"
     }
 
     /**
-     * 刷新源列。
+     * 刷新源列：全部源 + 服务端的每个源 + 内置源。
      *
-     * 刻意只分三类，不把每个 m3u 源都列出来：
-     * 家里通常只有几个源，逐个列反而把左栏撑得很长；
-     * 而用户真正想区分的是「哪些台走服务端 / 哪些是客户端现算的内置台」。
+     * 以前只分「自建源 / 内置源」两档。家里加到三个源（自建 m3u、广东组播、
+     * IPTV神器Pro）之后，想只看其中一个源根本点不到，只能在全量里翻。
+     * 现在按 bootstrap 下发的 sources 逐个列，按台数降序，空源不列。
      */
     private fun refreshSourceList() {
         if (!::srcList.isInitialized) return
         val rows = ArrayList<GroupAdapter.Row>()
         rows.add(GroupAdapter.Row("全部源", allChannels.size))
-        rows.add(GroupAdapter.Row("自建源", allChannels.count { it.sourceId >= 0 }))
+        allChannels.filter { it.sourceId > 0 }
+            .groupBy { it.sourceId }
+            .entries
+            .sortedByDescending { it.value.size }
+            .forEach { (sid, list) ->
+                rows.add(GroupAdapter.Row(srcNames[sid] ?: "源 $sid", list.size))
+            }
         val yspCount = allChannels.count { it.sourceId == com.litv.tv.data.YspClient.SOURCE_ID }
         if (yspCount > 0) rows.add(GroupAdapter.Row("内置源", yspCount))
         srcAdapter.submit(rows, sourceLabel(selSource))
@@ -1488,10 +1516,10 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
 
     /** 点了源列某一行。 */
     private fun onPickSource(name: String?) {
-        selSource = when (name) {
-            "自建源" -> SRC_SELF
-            "内置源" -> com.litv.tv.data.YspClient.SOURCE_ID
-            else -> 0L
+        selSource = when {
+            name == null || name == "全部源" -> 0L
+            name == "内置源" -> com.litv.tv.data.YspClient.SOURCE_ID
+            else -> srcNames.entries.firstOrNull { it.value == name }?.key ?: 0L
         }
         // 换源后原来的分组多半不存在了，不清掉会出现「这个分组里没有频道」的假空列表
         selGroup = ""

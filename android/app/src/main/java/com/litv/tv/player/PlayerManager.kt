@@ -212,6 +212,8 @@ class PlayerManager(
      */
     private var lastPosChangeAt = 0L
     private var stallRecovered = 0
+    /** 锁定单一内核时，本轮已经重建了几次（见 [MAX_LOCKED_RETRY]）。 */
+    private var lockedRetries = 0
     private var userPaused = false
 
     /** 进入暂停的时刻（elapsedRealtime），0 = 没暂停。用于判断「停太久该重回直播边缘」。 */
@@ -1115,6 +1117,9 @@ class PlayerManager(
         val remembered = prefs.engineFor(channelId).ifBlank { null }
         chain = EngineChain.chainFor(preferredEngine, remembered)
         chainIndex = 0
+        lockedRetries = 0
+        // 链上只有一个内核 = 用户显式锁定了播放内核：停帧阶梯不许换内核
+        frameStallGate.allowEngineSwitch = chain.size > 1
         // 换台必须重置「强制软解」。
         // 否则在某个 4K 台上硬解失败一次之后，后面所有频道都会走软解——
         // 1080p 本来硬解好好的，却因为上一个台的问题被拖成软解，白白吃 CPU。
@@ -1580,6 +1585,25 @@ class PlayerManager(
             onDirectFailed?.invoke(reason)
             return
         }
+        // 锁定单一内核（设置里显式选了 exo / vlc / mpv）：不换内核，只在它自己身上重试。
+        // 重试有上限，否则一个真的播不了的台会无限重建下去。
+        // 位置在「网络失败交给上层换线路」之后：换线路不是换内核，用户没禁止。
+        if (chain.size <= 1) {
+            lockedRetries++
+            if (lockedRetries > MAX_LOCKED_RETRY) {
+                callback?.onError(
+                    "${currentKind?.key ?: "当前"} 内核连续 $MAX_LOCKED_RETRY 次失败" +
+                        "（已锁定内核、未自动切换，可在设置里换内核或改 auto）"
+                )
+                return
+            }
+            Log.w(TAG, "内核 ${currentKind?.key} 失败($reason)，已锁定内核，第 $lockedRetries 次重建")
+            com.litv.tv.data.PlayLog.w(
+                TAG, "内核 ${currentKind?.key} 失败($reason)，已锁定内核，第 $lockedRetries 次重建"
+            )
+            startCurrent()
+            return
+        }
         chainIndex++
         if (chainIndex >= chain.size) {
             callback?.onError(chainFailMessage())
@@ -1817,6 +1841,14 @@ class PlayerManager(
 
         /** 自动恢复的次数上限。超过就不再重启，直接报错。 */
         const val MAX_STALL_RECOVER = 3
+
+        /**
+         * 锁定单一内核时，同一个内核最多重建几次。
+         *
+         * 锁死模式下没有"换内核"这条路，只能重建；但一个真的播不了的台
+         * 会一直重建下去，所以给上限，超了报错让用户换内核或改 auto。
+         */
+        const val MAX_LOCKED_RETRY = 3
 
         /** 网络类失败（DNS/连接）最多重试几次、每次间隔多久。 */
         const val NET_RETRY_MAX = 5

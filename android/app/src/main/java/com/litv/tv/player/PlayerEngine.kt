@@ -252,20 +252,26 @@ object EngineChain {
      */
     val DEFAULT = listOf(EngineKind.EXO, EngineKind.VLC, EngineKind.MPV)
 
-    /** 用户强制指定内核时，仍然允许它失败后回退到通用链。 */
+    /**
+     * 用户显式指定内核时**锁死**：只在它自己身上重试，不换到别的内核。
+     *
+     * 2026-12-12 用户明确要求：选 exo 就只在 exo 上重试，选 VLC / MPV 同理；
+     * 只有 auto 才允许在内核之间降级切换。之前这里返回
+     * `listOf(forced) + DEFAULT.filter { it != forced }`，即"你选的排最前、
+     * 失败仍会退到其余内核"——用户看到的就是"我选了 mpv，它自己跑到 Exo"。
+     */
     fun chainFor(preferred: String?, remembered: String?): List<EngineKind> {
-        // ★ 用户显式选了内核（设置里"播放内核"不是 auto）时，**以它为准**。
+        // 显式选了内核（设置里"播放内核"不是 auto）：单元素链 = 锁定。
         //
         // 以前是 `remembered ?: preferred` —— 按频道记忆优先，
         // 而每个台播过一次就会记下当时的内核，于是设置里怎么改都没用
         // （用户反馈"切换播放器没有作用"就是这个）。
-        // 记忆只在 auto 时才有意义：那是"这个台哪个内核能播"的经验值。
         val pref = EngineKind.from(preferred)
-        val forced = if (pref != null) pref else EngineKind.from(remembered)
-        val base = when (forced) {
-            null, EngineKind.EXO -> DEFAULT
-            else -> listOf(forced) + DEFAULT.filter { it != forced }
-        }
-        return base.distinct()
+        if (pref != null) return listOf(pref)
+
+        // auto：记忆优先 —— 那是"这个台哪个内核播过"的经验值，只在没锁定时才有意义。
+        val rememberedKind = EngineKind.from(remembered)
+            ?: return DEFAULT
+        return (listOf(rememberedKind) + DEFAULT.filter { it != rememberedKind }).distinct()
     }
 }

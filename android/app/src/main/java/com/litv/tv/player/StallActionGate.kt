@@ -86,6 +86,15 @@ class StallActionGate(
     /** 本轮已经动作了几次。 */
     val actionCount: Int get() = actionsTaken
 
+    /**
+     * 是否允许阶梯第 2 档走 [StallAction.NEXT_ENGINE]。
+     *
+     * 用户在设置里显式指定内核（exo / vlc / mpv）时由调用方置 false：那时
+     * [EngineChain.chainFor] 只给一个内核，换内核等于换到别的播放器，与
+     * "选了就只用它"相反。锁定模式下第 2 次动作改为再重建一次同一内核。
+     */
+    var allowEngineSwitch: Boolean = true
+
     /** 是否已经放弃（调用方据此停掉采样，等延时的下一次重试）。 */
     val isGivenUp: Boolean get() = givenUp
 
@@ -141,9 +150,10 @@ class StallActionGate(
         if (frozenMs < actionAfterMs) return StallAction.NONE
         // 最小间隔：刚动作过就再判一次，等于把一次卡顿放大成连续重建。
         if (lastActionAt != Long.MIN_VALUE && nowMs - lastActionAt < minIntervalMs) return StallAction.NONE
-        val action = when (actionsTaken) {
-            0 -> StallAction.REBUILD_SAME
-            1 -> StallAction.NEXT_ENGINE
+        val action = when {
+            actionsTaken == 0 -> StallAction.REBUILD_SAME
+            actionsTaken == 1 && allowEngineSwitch -> StallAction.NEXT_ENGINE
+            actionsTaken == 1 -> StallAction.REBUILD_SAME
             else -> StallAction.GIVE_UP
         }
         actionsTaken++

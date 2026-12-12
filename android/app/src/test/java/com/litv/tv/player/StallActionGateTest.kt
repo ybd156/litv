@@ -139,4 +139,16 @@ class StallActionGateTest {
         assertEquals(StallAction.NONE, g.onTick(105_000L))
         assertEquals(StallAction.REBUILD_SAME, g.onTick(110_000L))
     }
+
+    @Test
+    fun `锁定内核时第 2 次动作也只是重建，不换内核`() {
+        val g = gate()
+        g.allowEngineSwitch = false
+        assertEquals(StallAction.REBUILD_SAME, g.onStalled(0L, 10_000L, true))
+        g.endEpisode()
+        // 默认 allowEngineSwitch=true 时这里会返回 NEXT_ENGINE；锁定时必须还是重建
+        assertEquals(StallAction.REBUILD_SAME, g.onStalled(25_000L, 10_000L, true))
+        g.endEpisode()
+        assertEquals(StallAction.GIVE_UP, g.onStalled(50_000L, 10_000L, true))
+    }
 }

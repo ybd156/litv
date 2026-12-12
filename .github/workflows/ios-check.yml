@@ -66,6 +66,33 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # 文件头的权限注释承诺「失败时把编译错误推到 ci-logs 分支」，
+      # 但下面一直没有这段——于是失败只能在网页上翻，匿名 API 拿日志是 403。
+      # artifact 需要登录才能下载，分支则可以直接 `git fetch origin ci-logs`。
+      - name: 失败时把日志推到 ci-logs 分支
+        if: failure()
+        env:
+          GH_TOKEN_FOR_PUSH: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          LOG="$GITHUB_WORKSPACE/ios/build/c05-tests.log"
+          if [ ! -f "$LOG" ]; then echo "no c05-tests.log, nothing to push"; exit 0; fi
+          cd "$RUNNER_TEMP"
+          rm -rf push-logs && mkdir push-logs && cd push-logs
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp "$LOG" c05-tests.log
+          {
+            echo "sha: $GITHUB_SHA"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            grep -nE "error:|failed|Fatal|Assertion|Executed" c05-tests.log | head -80 || true
+          } > summary.txt
+          git add c05-tests.log summary.txt
+          git commit -qm "ci-logs: iOS $GITHUB_SHA"
+          git push -f "https://x-access-token:${GH_TOKEN_FOR_PUSH}@github.com/${GITHUB_REPOSITORY}.git" HEAD:ci-logs
+
   build-ios:
     runs-on: macos-latest
     timeout-minutes: 40

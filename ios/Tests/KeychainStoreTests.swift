@@ -51,8 +51,19 @@ final class KeychainStoreTests: XCTestCase {
     }
 
     /// 不存在的 account 读取应为 notFound（不是失败）——这是允许生成新 key 的唯一情况。
-    func testReadOutcomeOfMissingAccountIsNotFound() {
+    ///
+    /// 注意：无宿主 App 的单元测试 bundle 没有 keychain-access-groups entitlement，
+    /// 模拟器上 SecItemCopyMatching 会返回 errSecMissingEntitlement(-34018)。
+    /// 此时必须 fail-closed 为 `.failure`，不能被当成“条目存在”或损坏。
+    func testReadOutcomeOfMissingAccountIsNotFoundOrEntitlementUnavailable() {
         let account = "litv.test.missing." + UUID().uuidString
-        XCTAssertEqual(KeychainStore.readOutcome(account), .notFound)
+        switch KeychainStore.readOutcome(account) {
+        case .notFound:
+            break
+        case .failure(errSecMissingEntitlement):
+            break
+        case let other:
+            XCTFail("不存在的 account 应为 notFound；无 entitlement 时应为 failure(errSecMissingEntitlement)，实际: \(other)")
+        }
     }
 }

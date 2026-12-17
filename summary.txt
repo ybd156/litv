@@ -1,0 +1,14 @@
+sha: 679c66ffa5ab2e417334e0164ccaffbb85be0411
+run: https://github.com/ybd156/litv/actions/runs/50053041095
+
+516:	 Executed 11 tests, with 0 failures (0 unexpected) in 0.024 (0.103) seconds
+523:/Users/runner/work/litv/litv/ios/Tests/KeychainStoreTests.swift:56: error: -[LITVSessionTests.KeychainStoreTests testReadOutcomeOfMissingAccountIsNotFound] : XCTAssertEqual failed: ("failure(-34018)") is not equal to ("notFound")
+524:Test Case '-[LITVSessionTests.KeychainStoreTests testReadOutcomeOfMissingAccountIsNotFound]' failed (0.955 seconds).
+533:Test Suite 'KeychainStoreTests' failed at 2026-12-17 12:48:53.343.
+534:	 Executed 7 tests, with 1 failure (0 unexpected) in 1.021 (1.024) seconds
+555:	 Executed 9 tests, with 0 failures (0 unexpected) in 0.007 (0.010) seconds
+599:	 Executed 16 tests, with 0 failures (0 unexpected) in 1.477 (1.485) seconds
+600:Test Suite 'LITVSessionTests.xctest' failed at 2026-12-17 12:48:54.838.
+601:	 Executed 43 tests, with 1 failure (0 unexpected) in 2.528 (2.622) seconds
+602:Test Suite 'All tests' failed at 2026-12-17 12:48:54.838.
+603:	 Executed 43 tests, with 1 failure (0 unexpected) in 2.528 (2.624) seconds

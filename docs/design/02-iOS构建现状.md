@@ -95,7 +95,8 @@ XCTSkip 显示 `skipped` 会被判失败。
 **踩过的坑（值得记住）**：`VLCMediaPlayer.videoAspectRatio` 在 VLCKit 里是
 **`char *`**（Swift 导入为 `UnsafeMutablePointer<CChar>`），不是 `String`。
 按 `String` 赋值会编译失败，且这个错误让 iOS 构建连红 4 次才定位到——
-定位手段是 `ci-logs` 分支（见 `.github/workflows/ios-check.yml` 的失败导出步骤）。
+定位手段是 `ci-logs` 分支（编译错误）与 `ci-logs-tests` 分支（会话隔离测试日志），
+见 `.github/workflows/ios-check.yml` 的失败导出步骤。
 
 ## 四、未验证项（都是真的没验证）
 

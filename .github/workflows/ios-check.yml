@@ -26,13 +26,9 @@ jobs:
     name: iOS 会话隔离行为回归
     runs-on: macos-latest
     timeout-minutes: 20
-    # 仅失败时推 ci-logs 的步骤需要写权限；顶层保持只读。
+    # 仅失败时推 ci-logs-tests 的步骤需要写权限；顶层保持只读。
     permissions:
       contents: write
-    # 两个 job 都会 git push -f 到 ci-logs，必须串行，否则后推的覆盖先推的。
-    concurrency:
-      group: ios-check-ci-logs-${{ github.ref }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
         with:
@@ -73,10 +69,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # 文件头的权限注释承诺「失败时把编译错误推到 ci-logs 分支」，
-      # 但下面一直没有这段——于是失败只能在网页上翻，匿名 API 拿日志是 403。
-      # artifact 需要登录才能下载，分支则可以直接 `git fetch origin ci-logs`。
-      - name: 失败时把日志推到 ci-logs 分支
+      # 会话隔离测试的日志单独推到 ci-logs-tests 分支。
+      # 不要和 build-ios 共用 ci-logs：两 job 若在 job 级 concurrency 分组里串行，
+      # 后进入 pending 的 job 会把先前 pending 的 job 取消（GitHub Actions 语义）。
+      - name: 失败时把日志推到 ci-logs-tests 分支
         if: failure()
         env:
           GH_TOKEN_FOR_PUSH: ${{ secrets.GITHUB_TOKEN }}
@@ -98,16 +94,13 @@ jobs:
           } > summary.txt
           git add c05-tests.log summary.txt
           git commit -qm "ci-logs: iOS $GITHUB_SHA"
-          git push -f "https://x-access-token:${GH_TOKEN_FOR_PUSH}@github.com/${GITHUB_REPOSITORY}.git" HEAD:ci-logs
+          git push -f "https://x-access-token:${GH_TOKEN_FOR_PUSH}@github.com/${GITHUB_REPOSITORY}.git" HEAD:ci-logs-tests
 
   build-ios:
     runs-on: macos-latest
     timeout-minutes: 40
     permissions:
       contents: write
-    concurrency:
-      group: ios-check-ci-logs-${{ github.ref }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
         with:

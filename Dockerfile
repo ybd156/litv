@@ -14,7 +14,7 @@
 # （安全更新会替换旧版本导致构建失败），需要精确版本时在 digest 上变更评审。
 ARG NODE_IMAGE=node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 ARG GO_IMAGE=golang:1.23-bookworm@sha256:167053a2bb901972bf2c1611f8f52c44d5fe7e762e5cab213708d82c421614db
-ARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:e67eead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+ARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # ---------- 1. 管理台 ----------
 FROM ${NODE_IMAGE} AS admin

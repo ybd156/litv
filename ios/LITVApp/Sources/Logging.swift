@@ -15,17 +15,17 @@ enum LITVLog {
 
     /// 调试细节：Release 下整段裁掉。
     @inline(__always)
-    static func debug(_ logger: Logger, _ message: @autoclosure () -> String) {
+    static func debug(_ logger: Logger, _ message: @autoclosure @escaping () -> String) {
         #if DEBUG
         logger.debug("\(message(), privacy: .public)")
         #endif
     }
 
-    static func info(_ logger: Logger, _ message: @autoclosure () -> String) {
+    static func info(_ logger: Logger, _ message: @autoclosure @escaping () -> String) {
         logger.info("\(message(), privacy: .public)")
     }
 
-    static func error(_ logger: Logger, _ message: @autoclosure () -> String) {
+    static func error(_ logger: Logger, _ message: @autoclosure @escaping () -> String) {
         logger.error("\(message(), privacy: .public)")
     }
 }

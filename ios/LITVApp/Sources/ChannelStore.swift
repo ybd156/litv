@@ -144,7 +144,7 @@ final class ChannelStore {
         var urlById: [Int64: String] = [:]
         var headersById: [Int64: [String: String]] = [:]
         var fetchFailed = 0
-        let transport = session.httpTransport
+        let transport = await session.httpTransport
 
         for u in urls {
             guard let urlStr = u["url"] as? String else { continue }

@@ -31,6 +31,15 @@
             android:textColor="@color/text_secondary"
             android:textSize="16sp" />
 
+        <TextView
+            android:id="@+id/cleartextStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:textColor="#FFB74D"
+            android:textSize="14sp"
+            android:visibility="gone" />
+
         <!-- ============ 播放 ============ -->
         <TextView
             style="@style/SectionTitle"

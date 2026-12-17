@@ -142,6 +142,16 @@
             android:textColor="@color/accent"
             android:textSize="13sp" />
 
+        <TextView
+            android:id="@+id/cleartextWarning"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/bind_cleartext_warning"
+            android:textColor="#FFB74D"
+            android:textSize="14sp"
+            android:visibility="gone" />
+
 <TextView
             android:id="@+id/btnToggleHost"
             android:layout_width="wrap_content"

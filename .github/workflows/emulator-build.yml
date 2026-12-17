@@ -21,7 +21,7 @@ on:
     branches: [emulator]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: emulator-build
@@ -30,8 +30,14 @@ concurrency:
 jobs:
   build-x86:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    # 发布滚动 Release 需要写权限；顶层保持只读。
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: 准备 JDK 17
         uses: actions/setup-java@v6
@@ -63,9 +69,10 @@ jobs:
       - name: 发布到滚动 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           TAG="emulator-build"
           NOTES="供模拟器（x86）验证界面用。不是正式发布版本，请勿分发给终端用户。"
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" out/*.apk --prerelease --title "模拟器测试包（非正式版）" --notes "$NOTES"
-          echo "下载地址：https://github.com/${{ github.repository }}/releases/tag/$TAG"
+          echo "下载地址：https://github.com/${REPO}/releases/tag/$TAG"

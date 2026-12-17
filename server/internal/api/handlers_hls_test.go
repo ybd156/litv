@@ -125,17 +125,18 @@ func TestURIAttrInExtXKeyIsRewritten(t *testing.T) {
 func TestNestedDepthIsBounded(t *testing.T) {
 	a, _ := newTestAPI(t)
 
-	// 深度超过上限时，生成的地址不应继续把 depth 往上加。
+	// 深度超过上限时，不再生成代理地址（否则下一跳还会继续套娃）。
 	u := a.segmentURLDepth("http://x/a.m3u8", 1, "dk", 5, 4)
-	if !strings.Contains(u, "depth=5") {
-		t.Errorf("depth 没有被写进代理地址：%s", u)
+	if u != "http://x/a.m3u8" {
+		t.Errorf("超过上限仍被改写成代理地址：%s", u)
 	}
-	// 解析回来确认 depth 可被下一跳读到
-	parsed, err := url.Parse(u)
+	// 上限边界（depth == maxDepth）仍走代理并保留 depth。
+	u0 := a.segmentURLDepth("http://x/a.m3u8", 1, "dk", 4, 4)
+	parsed, err := url.Parse(u0)
 	if err != nil {
 		t.Fatalf("解析失败: %v", err)
 	}
-	if parsed.Query().Get("depth") != "5" {
+	if parsed.Query().Get("depth") != "4" {
 		t.Errorf("depth 参数错误：%s", parsed.Query().Get("depth"))
 	}
 }

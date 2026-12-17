@@ -22,7 +22,7 @@ import { derivedSourceStatus, sourceError } from '@/utils/sourceStatus'
 import { isRefreshRunning, refreshDetail, refreshSummary, sourceCountsOf } from '@/utils/sourceRefresh'
 import { canWrite } from '@/session'
 
-const { data, loading, error, run } = useAsyncData<Source[]>(sourcesApi.listSources)
+const { data, loading, error, run } = useAsyncData<Source[]>((signal) => sourcesApi.listSources({ signal }))
 const sources = computed(() => data.value ?? [])
 
 const formShow = ref(false)

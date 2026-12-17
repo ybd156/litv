@@ -92,6 +92,17 @@ extension ChannelGroup {
 
 /// 服务端来源：server/internal/store/models.go 的 EPGProgram，
 /// 由 handlers_client_browse.go 的 tvEPG 放进 {"channel":…,"programs":[…]} 的 programs 里。
+/// 共享的 HH:mm formatter：以前每个 `timeText` 访问都 new 一个 DateFormatter，
+/// 节目单几十行 × 每秒刷新时开销很大。只在主线程 UI 中使用。
+private enum EpgProgramFormatting {
+    static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+}
+
 struct EpgProgram: Codable, Identifiable, Hashable {
     let id: Int64
     var epgChannelId: Int64 = 0
@@ -108,16 +119,19 @@ struct EpgProgram: Codable, Identifiable, Hashable {
         case endAt = "end_at"
     }
 
-    var isNow: Bool {
-        let now = Int64(Date().timeIntervalSince1970)
+    func isNow(at date: Date = Date()) -> Bool {
+        let now = Int64(date.timeIntervalSince1970)
         return startAt <= now && endAt > now
     }
 
+    var isNow: Bool { isNow(at: Date()) }
+
     var timeText: String {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        let s = f.string(from: Date(timeIntervalSince1970: TimeInterval(startAt)))
-        return s
+        EpgProgramFormatting.timeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(startAt)))
+    }
+
+    var endTimeText: String {
+        EpgProgramFormatting.timeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(endAt)))
     }
 }
 
@@ -369,8 +383,10 @@ struct PlayInfo: Codable {
     /// ua 是历史字段；headers 里已有 User-Agent 时以 headers 为准。
     /// 含换行的值一律丢弃，避免头注入。
     func playHeaders(defaultUA: String) -> [String: String] {
-        var out = headers.filter { !$0.key.isEmpty && !$0.value.isEmpty
-            && !$0.value.contains("\n") && !$0.value.contains("\r") }
+        var out = headers.filter { k, v in
+            !k.isEmpty && !v.isEmpty && !k.contains("\n") && !k.contains("\r")
+                && !v.contains("\n") && !v.contains("\r")
+        }
         if !out.keys.contains(where: { $0.caseInsensitiveCompare("User-Agent") == .orderedSame }) {
             out["User-Agent"] = ua.isEmpty ? defaultUA : ua
         }
@@ -500,10 +516,29 @@ struct DlnaRenderer: Codable, Identifiable, Hashable {
     }
 }
 
+extension DlnaRenderer {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        udn = try c.litv(.udn, "")
+        name = try c.litv(.name, "")
+        model = try c.litv(.model, "")
+        location = try c.litv(.location, "")
+        controlUrl = try c.litv(.controlUrl, "")
+    }
+}
+
 /// /tv/dlna/renderers 的返回外壳
 struct DlnaRenderersResponse: Codable {
     var total: Int = 0
     var items: [DlnaRenderer] = []
+}
+
+extension DlnaRenderersResponse {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        total = try c.litv(.total, Int(0))
+        items = try c.litv(.items, [DlnaRenderer]())
+    }
 }
 
 /// 可被遥控的设备（GET /tv/remote/targets）。
@@ -513,6 +548,17 @@ struct RemoteTarget: Codable, Identifiable, Hashable {
     var platform: String = ""
     var model: String = ""
     var online: Bool = false
+}
+
+extension RemoteTarget {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.litv(.id, Int64(0))
+        name = try c.litv(.name, "")
+        platform = try c.litv(.platform, "")
+        model = try c.litv(.model, "")
+        online = try c.litv(.online, false)
+    }
 }
 
 struct TimeshiftInfo: Codable {

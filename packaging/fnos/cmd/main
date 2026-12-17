@@ -148,6 +148,16 @@ is_running() {
     return 0
 }
 
+# 确认 PID 对应的进程确实是 litvd：读 /proc/<pid>/cmdline，读不到时按"不是"处理（宁可不停也不误杀）
+pid_is_litvd() {
+    local pid="$1" cmd=""
+    [ -n "${pid}" ] || return 1
+    [ -r "/proc/${pid}/cmdline" ] || return 1
+    cmd=$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null || true)
+    [ -n "${cmd}" ] || return 1
+    printf '%s' "${cmd}" | grep -Fq "${BIN_NAME}"
+}
+
 # 若记录到的是 runuser/su 这类包装进程，返回它的子进程（真正的 litvd）
 resolve_daemon_pid() {
     local pid="$1"
@@ -344,6 +354,13 @@ stop_app() {
 
     if ! kill -0 "${pid}" 2>/dev/null; then
         log_msg "PID ${pid} 已不存在，清理 PID 文件"
+        rm -f "${PID_FILE}" "${SOCK}" 2>/dev/null || true
+        return 0
+    fi
+
+    # 发信号前确认该 PID 确实是 litvd（防 PID 复用后误杀无关进程）
+    if ! pid_is_litvd "${pid}"; then
+        log_msg "PID ${pid} 的 cmdline 不含 ${BIN_NAME}，拒绝发信号（可能已被复用）；只清理陈旧状态文件"
         rm -f "${PID_FILE}" "${SOCK}" 2>/dev/null || true
         return 0
     fi

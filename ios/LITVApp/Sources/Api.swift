@@ -177,12 +177,18 @@ struct ApiClient {
     ///   {"channel":{…},"programs":[],"note":"该频道未关联 EPG"}  未关联 EPG
     /// 所以按 EpgResponse 解外壳，再把 programs 摊平成数组给界面用。
     /// 未关联 EPG 或当天没节目时返回空数组（不是错误）。
-    func epg(channelId: Int64, day: Int = 0) async throws -> [EpgProgram] {
+    /// 取节目单完整响应（含服务端按时区算好的 `day_start` / `day_end`）。
+    ///
+    /// AGENTS §11：节目单日边界由服务端下发，客户端不要按设备时区自己算。
+    func epgResponse(channelId: Int64, day: Int = 0) async throws -> EpgResponse {
         guard let req = request("/api/v1/tv/epg/\(channelId)?day=\(day)", method: "GET", body: nil) else {
             throw ApiError(message: "地址无效")
         }
-        let r = try await send(req, as: EpgResponse.self)
-        return r.programs
+        return try await send(req, as: EpgResponse.self)
+    }
+
+    func epg(channelId: Int64, day: Int = 0) async throws -> [EpgProgram] {
+        try await epgResponse(channelId: channelId, day: day).programs
     }
 
     func favorite(channelId: Int64, on: Bool) async throws {

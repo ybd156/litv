@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { NButton, NSpin } from 'naive-ui'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import AdminLayout from '@/layouts/AdminLayout.vue'
 import LoginView from '@/views/LoginView.vue'
 import NotAuthorizedView from '@/views/NotAuthorizedView.vue'
 import SetupView from '@/views/SetupView.vue'
 import { authApi } from '@/api'
-import { loadSession, markUnauthenticated, session } from '@/session'
+import { installSessionSync, loadSession, markUnauthenticated, session } from '@/session'
 import { setUnauthorizedHandler } from '@/api/http'
 import { usesPassword } from '@/deploy'
 
@@ -34,8 +34,11 @@ const needSetup = computed(
   () => session.state === 'unauthenticated' && setupRequired.value && usesPassword(),
 )
 
+let stopSessionSync: (() => void) | null = null
+
 onMounted(async () => {
   setUnauthorizedHandler(markUnauthenticated)
+  stopSessionSync = installSessionSync()
   try {
     const state = await authApi.fetchSetupState()
     setupRequired.value = state.required
@@ -43,6 +46,11 @@ onMounted(async () => {
     setupRequired.value = false
   }
   void loadSession()
+})
+
+onUnmounted(() => {
+  stopSessionSync?.()
+  stopSessionSync = null
 })
 </script>
 

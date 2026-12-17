@@ -5,6 +5,7 @@ import * as sourcesApi from '@/api/modules/sources'
 import type { ProxyMode, Source, SourceInput, SourceType } from '@/api/types'
 import { toErrorMessage } from '@/api/errors'
 import { toast } from '@/utils/feedback'
+import { canWrite } from '@/session'
 
 const props = defineProps<{ show: boolean; source?: Source | null }>()
 const emit = defineEmits<{
@@ -141,6 +142,10 @@ function validate(): boolean {
 }
 
 async function submit(): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前为只读访问，不能保存源')
+    return
+  }
   if (!validate()) return
   saving.value = true
   try {
@@ -267,7 +272,7 @@ function close(): void {
     <template #footer>
       <NSpace justify="end">
         <NButton quaternary @click="close">取消</NButton>
-        <NButton type="primary" :loading="saving" @click="submit">
+        <NButton type="primary" :loading="saving" :disabled="!canWrite" @click="submit">
           {{ isEdit ? '保存' : '添加' }}
         </NButton>
       </NSpace>

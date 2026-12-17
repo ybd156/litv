@@ -53,15 +53,28 @@ replace_line_marked() {
 yaml_dq() {
     local s="$1"
     case "${s}" in
-        *$'\n'*) return 1 ;;
+        *$'\n'*|*$'\r'*) return 1 ;;
     esac
-    local out="" i=0 n=${#s} ch
+    local out="" i=0 n=${#s} ch code
     while [ "$i" -lt "$n" ]; do
         ch="${s:$i:1}"
         case "${ch}" in
             \\) out="${out}\\\\" ;;
             \")  out="${out}\\\"" ;;
-            *)  out="${out}${ch}" ;;
+            $'\t') out="${out}\\t" ;;
+            *)
+                # 其余 C0 控制字符与 DEL 一律转成 \xNN，避免破坏 YAML 标量
+                if LC_ALL=C printf '%d' "'${ch}" >/dev/null 2>&1; then
+                    code=$(LC_ALL=C printf '%d' "'${ch}" 2>/dev/null || echo 32)
+                    if [ "${code}" -lt 32 ] || [ "${code}" -eq 127 ]; then
+                        out="${out}$(printf '\\x%02x' "${code}")"
+                    else
+                        out="${out}${ch}"
+                    fi
+                else
+                    out="${out}${ch}"
+                fi
+                ;;
         esac
         i=$((i + 1))
     done

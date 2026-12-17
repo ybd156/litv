@@ -18,6 +18,18 @@ enum KeychainStore {
         case badValue
     }
 
+    /// 一次读取的三种结果。关键区别：**条目不存在**（正常，可以创建）
+    /// 与 **读取失败**（系统钥匙串不可用/被锁/entitlement 缺失等，必须 fail-closed）。
+    /// 旧实现把两者都当成 nil，导致失败时 migrate/loadDeviceKey 会生成新
+    /// device_key 并尝试覆盖，甚至把用户踢成新设备。
+    enum ReadOutcome: Equatable {
+        case found(String)
+        case notFound
+        case failure(OSStatus)
+        /// 条目存在但数据不是合法非空 UTF-8 字符串，按损坏处理（fail-closed）。
+        case corrupted
+    }
+
     /// 服务名从 bundle id 派生，不写死业务名，也不含任何本机信息。
     private static var service: String {
         (Bundle.main.bundleIdentifier ?? "litv") + ".credentials"
@@ -31,19 +43,38 @@ enum KeychainStore {
         ]
     }
 
-    /// 读取。条目不存在返回 nil（这是正常状态，不是错误）。
-    static func read(_ account: String) -> String? {
+    /// 把 `SecItemCopyMatching` 的返回值映射为三态结果（纯函数，便于单测）。
+    static func classify(_ status: OSStatus, data: Data?) -> ReadOutcome {
+        switch status {
+        case errSecSuccess:
+            guard let data = data,
+                  let text = String(data: data, encoding: .utf8),
+                  !text.isEmpty else {
+                return .corrupted
+            }
+            return .found(text)
+        case errSecItemNotFound:
+            return .notFound
+        default:
+            return .failure(status)
+        }
+    }
+
+    /// 读取并保留失败语义。**不要**用它判断"没有条目"而直接生成新 key。
+    static func readOutcome(_ account: String) -> ReadOutcome {
         var q = query(account)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let text = String(data: data, encoding: .utf8),
-              !text.isEmpty else {
-            return nil
-        }
-        return text
+        let status = SecItemCopyMatching(q as CFDictionary, &item)
+        return classify(status, data: item as? Data)
+    }
+
+    /// 兼容入口：只在「条目不存在」时返回 nil；读取失败也返回 nil，
+    /// 但需要区分失败调用方必须改用 `readOutcome`。
+    static func read(_ account: String) -> String? {
+        if case .found(let value) = readOutcome(account) { return value }
+        return nil
     }
 
     /// 写入（已存在则更新）。
@@ -76,27 +107,48 @@ enum KeychainStore {
         SecItemDelete(query(account) as CFDictionary)
     }
 
+    /// 迁移结果。调用方必须能区分「确实没有」与「读失败」。
+    enum MigrationOutcome {
+        case value(String)
+        case missing
+        case unavailable
+    }
+
     /// 一次性迁移：UserDefaults（旧的明文位置）→ Keychain。
     ///
-    /// 只在 Keychain 里还没有该条目时才迁移；迁移成功后**删掉旧键**，
-    /// 不让明文继续躺在 plist 里。若 Keychain 已有值但旧键还在，也顺手清掉。
-    ///
-    /// 写 Keychain 失败时**保留**旧值（下次启动还能再试一次），
-    /// 但本次返回 nil —— 调用方据此把用户当作未登录。
-    static func migrate(account: String, legacyKey: String) -> String? {
+    /// 语义：
+    ///   · Keychain 已有值：删掉旧明文键并返回该值；
+    ///   · 读取 Keychain 失败：**不改任何东西、不生成、不覆盖**，返回 unavailable；
+    ///   · Keychain 确实没有：有旧值就尝试写入；**写入失败也会删除旧明文 token**
+    ///     （要求：迁移写失败不保留明文 token），返回 unavailable；
+    ///   · 没有旧值：missing。
+    static func migrateOutcome(account: String, legacyKey: String) -> MigrationOutcome {
         let legacy = UserDefaults.standard.string(forKey: legacyKey) ?? ""
-        if let existing = read(account) {
+        switch readOutcome(account) {
+        case .found(let existing):
             if !legacy.isEmpty { UserDefaults.standard.removeObject(forKey: legacyKey) }
-            return existing
+            return .value(existing)
+        case .failure, .corrupted:
+            // 读失败：fail-closed，不写、不删、不生成。
+            return .unavailable
+        case .notFound:
+            guard !legacy.isEmpty else { return .missing }
+            do {
+                try write(legacy, account: account)
+                UserDefaults.standard.removeObject(forKey: legacyKey)
+                return .value(legacy)
+            } catch {
+                // 写失败不能把明文继续留在 UserDefaults 里。
+                UserDefaults.standard.removeObject(forKey: legacyKey)
+                return .unavailable
+            }
         }
-        guard !legacy.isEmpty else { return nil }
-        do {
-            try write(legacy, account: account)
-            UserDefaults.standard.removeObject(forKey: legacyKey)
-            return legacy
-        } catch {
-            return nil
-        }
+    }
+
+    /// 兼容旧签名：失败与不存在都返回 nil，调用方按未登录处理。
+    static func migrate(account: String, legacyKey: String) -> String? {
+        if case .value(let v) = migrateOutcome(account: account, legacyKey: legacyKey) { return v }
+        return nil
     }
 }
 
@@ -117,7 +169,10 @@ enum CredentialStore {
 
     /// 读 token：Keychain 优先；没有则尝试从旧 UserDefaults 迁移一次。
     static func loadToken() -> String {
-        KeychainStore.migrate(account: tokenAccount, legacyKey: legacyTokenKey) ?? ""
+        switch KeychainStore.migrateOutcome(account: tokenAccount, legacyKey: legacyTokenKey) {
+        case .value(let v): return v
+        case .missing, .unavailable: return ""
+        }
     }
 
     /// 写 token。返回 false 表示**没能存进安全存储**，调用方必须当作未登录处理。
@@ -155,22 +210,24 @@ enum CredentialStore {
 
     /// 设备标识：存 Keychain，重装/清数据后**不变**（AGENTS §3 要求）。
     ///
-    /// 旧实现是随机 UUID 存 UserDefaults，重装即变 → 每次重装都要管理员重新批准。
-    /// 迁移时保留旧值，避免升级当天掉绑定。
+    /// 返回 nil 表示 Keychain 读取失败（fail-closed）：**不生成新 key、不写盘**，
+    /// 让注册明确失败，而不是悄悄换一台"新设备"覆盖原身份。
     ///
-    /// 兜底：Keychain 写不进去时仍返回本次生成的值（否则 App 连注册都做不了），
-    /// 只是它活不过这次安装——这是最坏情况下可接受的下限，且**不会**导致
-    /// 同一次运行里身份抖动（见 cachedDeviceKey）。
+    /// 只有明确 `notFound` 时才生成新 UUID 并尽力落盘；写失败仍返回本次运行内
+    /// 稳定的值（否则 App 连注册都做不了），且不导致身份抖动（见 cachedDeviceKey）。
     ///
     /// 注意：解绑/清 token **绝不**调用这里删 device-key，
     /// 否则重新绑定会被服务端当成一台新设备，又要重新审批。
-    static func loadDeviceKey() -> String {
+    static func loadDeviceKey() -> String? {
         if let cached = cachedDeviceKey { return cached }
         let value: String
-        if let existing = KeychainStore.migrate(
-            account: deviceKeyAccount, legacyKey: legacyDeviceKeyKey) {
+        switch KeychainStore.migrateOutcome(account: deviceKeyAccount,
+                                            legacyKey: legacyDeviceKeyKey) {
+        case .value(let existing):
             value = existing
-        } else {
+        case .unavailable:
+            return nil
+        case .missing:
             let fresh = UUID().uuidString.replacingOccurrences(of: "-", with: "")
             // 只在首次生成时尝试落盘；失败不影响本次运行内的稳定性
             try? KeychainStore.write(fresh, account: deviceKeyAccount)
@@ -178,5 +235,10 @@ enum CredentialStore {
         }
         cachedDeviceKey = value
         return value
+    }
+
+    /// 测试用：清空进程内 device_key 缓存。
+    static func resetCachedDeviceKeyForTesting() {
+        cachedDeviceKey = nil
     }
 }

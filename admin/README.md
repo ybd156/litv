@@ -15,7 +15,7 @@ npm run build:mock   # 带假数据的构建，用来离线验证界面
 npm run preview      # 本地静态预览 dist/
 ```
 
-打开 <http://localhost:5273/app/litv/>（注意结尾斜杠）。
+打开 <http://127.0.0.1:5273/app/litv/>（注意结尾斜杠；开发服务器只监听回环地址，不对外暴露）。
 
 ## 关于 registry
 
@@ -50,7 +50,7 @@ src/
 │  ├─ types.ts           # 与 01-API.md 对齐的实体类型（snake_case）
 │  ├─ normalize.ts       # 数组/{items:[]}/{lines:[]} 归一化
 │  ├─ modules/           # sources / channels / epg / devices / system 五个领域
-│  └─ mock/              # VITE_MOCK=1 时的假数据 + 假路由
+│  └─ mock/              # 仅 mock 模式动态加载的假数据 + 假路由（生产包不含）
 ├─ composables/          # useAsyncData（三态加载）、useDragSort（原生 HTML5 拖拽）
 ├─ components/           # 图标、三态块、表头、弹窗、抽屉、面板（按功能拆）
 ├─ layouts/AdminLayout.vue
@@ -73,14 +73,20 @@ src/
 
 ## Mock 模式
 
-`VITE_MOCK=1`（`npm run dev:mock` / `npm run build:mock`）时所有请求走 `src/api/mock/`，数据在内存里，刷新即还原。
+Mock 是**编译期模式**，不是运行时开关：只有 Vite `--mode mock`（`npm run dev:mock` / `npm run build:mock`）会把
+`__MOCK_MODE__` 定义为 `true`，此时所有请求走 `src/api/mock/`，数据在内存里，刷新即还原。
+`src/api/http.ts` 只在 `import.meta.env.DEV || __MOCK_MODE__` 分支里**动态** `import('./mock')`，
+生产构建这两个常量都是 `false`，Rollup 会把整个 mock 分块摇掉，产物内不含假数据。
 
-地址栏参数可以覆盖：
+地址栏参数仅在**开发服务器**（以及 mock 构建的开发期）生效：
 
 | 参数 | 效果 |
 |---|---|
-| `?mock=1` | 强制用假数据（生产构建也能用，方便现场演示） |
-| `?mock=unauth` | 让 `system/me` 返回 2001，用来预览「请从飞牛桌面打开」那一页 |
+| `?mock=1` / `?mock=true` | 开发模式下临时使用假数据 |
+| `?mock=unauth` | 让 `system/me` 返回 2001，预览「请从飞牛桌面打开」那一页 |
+| `?mock=0` / `?mock=false` | 关闭开发模式的临时 mock |
+
+**生产构建忽略地址栏参数与浏览器存储**，不会在生产界面被切进假数据模式。
 
 假数据覆盖：4 个源（含 1 个拉取失败、1 个停用、1 个从没拉过）、51 个频道 / 6 个分组、每频道 1~3 条线路、
 30 个 EPG 频道（含未匹配）、5 台设备（含 1 台待批准）、200+ 行日志、系统配置与版本信息。
@@ -98,6 +104,15 @@ src/
 | **合计** | **约 920 kB** | **约 262 kB**（预算 400 kB） |
 
 没引图表库、没引 `@vicons`（图标是自写的 24×24 SVG path），拖拽用原生 HTML5 而不是 sortablejs。
+
+## 测试
+
+```bash
+npm test   # Node 内置测试运行器（无额外依赖），覆盖 utils/format.ts 时间边界
+```
+
+时间展示与导出统一用**浏览器本地时区**：界面用 `fmtDateTime` / `fmtClock`，日志导出用 `fmtIsoLocal`
+（ISO 8601，带本地时区偏移，如 `+08:00`），避免 `toISOString()` 的 UTC 与屏幕差 8 小时。
 
 ## 页面清单
 

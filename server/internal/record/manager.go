@@ -20,6 +20,8 @@ import (
 
 	"github.com/litv/litv/server/internal/fetch"
 	"github.com/litv/litv/server/internal/ffmpeg"
+	"github.com/litv/litv/server/internal/ffproxy"
+	"github.com/litv/litv/server/internal/safedial"
 	"github.com/litv/litv/server/internal/store"
 )
 
@@ -29,6 +31,19 @@ type Options struct {
 	Dir    string
 	// UserAgent 上游 UA（部分源站校验）
 	UserAgent string
+	// DialPolicy 是 ffmpeg 出站代理使用的地址策略；零值即严格默认策略。
+	// 仅测试注入用。
+	DialPolicy safedial.Policy
+}
+
+// recordRun 是一次录制进程的运行状态。
+type recordRun struct {
+	cmd *exec.Cmd
+	// mu 串行化「停止标记 + 状态写回」，避免 Stop 标 canceled 后
+	// Wait 协程又把 finished/failed 写回去。
+	mu      sync.Mutex
+	stopped bool
+	done    chan struct{}
 }
 
 // Manager 管理录制任务。
@@ -36,13 +51,35 @@ type Manager struct {
 	opt Options
 	st  *store.Store
 
-	mu   sync.Mutex
-	runs map[int64]*exec.Cmd // recordingID -> 进程
+	mu       sync.Mutex
+	runs     map[int64]*recordRun // recordingID -> 运行中进程
+	starting map[int64]struct{}   // 正在异步启动的录制，防重复拉起
+
+	proxyOnce sync.Once
+	proxy     *ffproxy.Server
+	proxyErr  error
 }
 
 // NewManager 创建。
 func NewManager(st *store.Store, opt Options) *Manager {
-	return &Manager{opt: opt, st: st, runs: make(map[int64]*exec.Cmd)}
+	return &Manager{
+		opt: opt, st: st,
+		runs:     make(map[int64]*recordRun),
+		starting: make(map[int64]struct{}),
+	}
+}
+
+func (m *Manager) ensureProxy() (*ffproxy.Server, error) {
+	m.proxyOnce.Do(func() {
+		m.proxy, m.proxyErr = ffproxy.Start(ffproxy.Options{Policy: m.opt.DialPolicy})
+	})
+	if m.proxy == nil {
+		if m.proxyErr == nil {
+			return nil, fmt.Errorf("出站代理未启动")
+		}
+		return nil, m.proxyErr
+	}
+	return m.proxy, nil
 }
 
 // Available 判断能否录制。
@@ -97,7 +134,7 @@ func (m *Manager) Run(ctx context.Context) {
 }
 
 func (m *Manager) tick(ctx context.Context) {
-	jobs, err := m.st.RecordingsByStatus(ctx, "scheduled", 50)
+	jobs, err := m.st.DueRecordings(ctx, time.Now().Unix(), 50)
 	if err != nil {
 		slog.Warn("读取录制任务失败", "err", err)
 		return
@@ -107,24 +144,45 @@ func (m *Manager) tick(ctx context.Context) {
 	for _, j := range jobs {
 		m.mu.Lock()
 		_, running := m.runs[j.ID]
+		_, starting := m.starting[j.ID]
+		if !running && !starting {
+			m.starting[j.ID] = struct{}{}
+		}
 		m.mu.Unlock()
-		if running {
+		if running || starting {
 			continue
+		}
+		release := func() {
+			m.mu.Lock()
+			delete(m.starting, j.ID)
+			m.mu.Unlock()
 		}
 
 		// 窗口已过且从未开录 → 错过了（服务停机、上游不可用等）
 		if j.EndAt <= now {
 			slog.Warn("录制窗口已过，标记失败", "recording", j.ID, "start", j.StartAt, "end", j.EndAt)
 			_ = m.st.UpdateRecording(ctx, j.ID, "failed", "", 0)
+			release()
+			continue
+		}
+		if j.StartAt > now {
+			release()
 			continue
 		}
 
 		// 进入窗口 → 立刻开录。
 		// 即使晚了也照录：start() 会按"距结束还剩多少"来定时长，
 		// 保证结束时间点不变（预约录制就该在节目结束时停）。
-		if j.StartAt <= now {
-			m.start(j)
-		}
+		// 异步启动：BestStream 等 DB 查询不阻塞整轮调度，
+		// 其它到点任务可以并行开录。starting 标记防同一录制重复拉起。
+		go func(rec store.Recording) {
+			defer func() {
+				m.mu.Lock()
+				delete(m.starting, rec.ID)
+				m.mu.Unlock()
+			}()
+			m.start(rec)
+		}(j)
 	}
 }
 
@@ -143,6 +201,12 @@ func (m *Manager) start(j store.Recording) {
 		_ = m.st.UpdateRecording(context.Background(), j.ID, "failed", "", 0)
 		return
 	}
+	proxy, perr := m.ensureProxy()
+	if perr != nil {
+		slog.Warn("录制失败：出站代理不可用", "recording", j.ID, "err", perr)
+		_ = m.st.UpdateRecording(context.Background(), j.ID, "failed", "", 0)
+		return
+	}
 
 	name := fmt.Sprintf("rec%d-ch%d-%s.ts", j.ID, j.ChannelID,
 		time.Unix(j.StartAt, 0).Format("20060102-1504"))
@@ -154,7 +218,9 @@ func (m *Manager) start(j store.Recording) {
 		duration = 5
 	}
 
-	cmd := exec.Command(m.ffmpegPath(), m.args(stream, duration, path)...)
+	args := append(proxy.ProxyArgs(), m.args(stream, duration, path)...)
+	cmd := exec.Command(m.ffmpegPath(), args...)
+	cmd.Env = proxy.ProxyEnv(os.Environ())
 
 	if err := cmd.Start(); err != nil {
 		slog.Warn("启动录制进程失败", "recording", j.ID, "err", err)
@@ -162,30 +228,63 @@ func (m *Manager) start(j store.Recording) {
 		return
 	}
 
+	run := &recordRun{cmd: cmd, done: make(chan struct{})}
 	m.mu.Lock()
-	m.runs[j.ID] = cmd
+	m.runs[j.ID] = run
 	m.mu.Unlock()
 
-	_ = m.st.UpdateRecording(context.Background(), j.ID, "recording", path, 0)
+	// 与 Stop 串行：若进程启动期间已被取消（或记录被删除），
+	// 不能再用 recording 把 canceled 覆盖回去。
+	run.mu.Lock()
+	if rec, e := m.st.GetRecording(context.Background(), j.ID); e != nil || rec == nil || rec.Status == "canceled" {
+		run.stopped = true
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	} else {
+		_ = m.st.UpdateRecording(context.Background(), j.ID, "recording", path, 0)
+	}
+	run.mu.Unlock()
 	slog.Info("开始录制", "recording", j.ID, "channel", j.ChannelID, "path", path)
 
 	go func() {
 		err := cmd.Wait()
-		m.mu.Lock()
-		delete(m.runs, j.ID)
-		m.mu.Unlock()
-
-		var size int64
-		if st, e := os.Stat(path); e == nil {
-			size = st.Size()
-		}
-		status := "finished"
-		if err != nil && size < 1024 {
-			status = "failed"
-		}
-		_ = m.st.UpdateRecording(context.Background(), j.ID, status, path, size)
-		slog.Info("录制结束", "recording", j.ID, "status", status, "bytes", size)
+		m.finishRun(j.ID, run, err, path)
 	}()
+}
+
+// finishRun 收尾一次录制进程：登记清理与状态回写。
+//
+// 不变量：
+//   - 已 Stop 的录制（run.stopped）只保留 canceled，不回写 finished/failed；
+//   - 只删除「自己」的 runs 登记，同一 id 的新进程不受旧 Wait 影响。
+func (m *Manager) finishRun(id int64, run *recordRun, waitErr error, path string) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.done != nil {
+		close(run.done)
+	}
+	m.mu.Lock()
+	if cur, ok := m.runs[id]; ok && cur == run {
+		delete(m.runs, id)
+	}
+	m.mu.Unlock()
+	if run.stopped {
+		slog.Info("录制已停止", "recording", id)
+		return
+	}
+	var size int64
+	if st, e := os.Stat(path); e == nil {
+		size = st.Size()
+	}
+	status := "finished"
+	if waitErr != nil && size < 1024 {
+		status = "failed"
+	}
+	if m.st != nil {
+		_ = m.st.UpdateRecording(context.Background(), id, status, path, size)
+	}
+	slog.Info("录制结束", "recording", id, "status", status, "bytes", size)
 }
 
 // args 拼 ffmpeg 的录制参数。
@@ -225,24 +324,45 @@ func (m *Manager) args(stream *store.Stream, duration int64, path string) []stri
 // Stop 手动停止某条录制。
 func (m *Manager) Stop(id int64) {
 	m.mu.Lock()
-	cmd, ok := m.runs[id]
+	run, ok := m.runs[id]
 	m.mu.Unlock()
-	if ok && cmd.Process != nil {
-		_ = cmd.Process.Kill()
+	if !ok {
+		// 还没开录（scheduled）的预约录制也应取消，否则下一轮 tick 会照常开录。
+		// 已结束的（finished/failed/canceled）保持原状态。
+		if m.st != nil {
+			if rec, err := m.st.GetRecording(context.Background(), id); err == nil &&
+				(rec.Status == "scheduled" || rec.Status == "recording") {
+				_ = m.st.UpdateRecording(context.Background(), id, "canceled", "", 0)
+			}
+		}
+		return
 	}
+	// 串行化：与 Wait 协程的状态写回互斥。
+	run.mu.Lock()
+	run.stopped = true
+	if run.cmd != nil && run.cmd.Process != nil {
+		_ = run.cmd.Process.Kill()
+	}
+	if m.st != nil {
+		_ = m.st.UpdateRecording(context.Background(), id, "canceled", "", 0)
+	}
+	run.mu.Unlock()
 }
 
 func (m *Manager) stopAll() {
 	m.mu.Lock()
-	cmds := make([]*exec.Cmd, 0, len(m.runs))
-	for _, c := range m.runs {
-		cmds = append(cmds, c)
+	runs := make([]*recordRun, 0, len(m.runs))
+	for _, r := range m.runs {
+		runs = append(runs, r)
 	}
-	m.runs = map[int64]*exec.Cmd{}
+	m.runs = make(map[int64]*recordRun)
 	m.mu.Unlock()
-	for _, c := range cmds {
-		if c.Process != nil {
-			_ = c.Process.Kill()
+	for _, r := range runs {
+		if r.cmd != nil && r.cmd.Process != nil {
+			_ = r.cmd.Process.Kill()
 		}
+	}
+	if m.proxy != nil {
+		m.proxy.Close()
 	}
 }

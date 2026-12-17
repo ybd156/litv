@@ -2034,8 +2034,32 @@ func (s *Store) SetDeviceConfigVersioned(ctx context.Context, id int64, cfgJSON 
 
 // ---------- bind codes ----------
 
+// DeviceExists 判断设备是否存在。
+func (s *Store) DeviceExists(ctx context.Context, id int64) (bool, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM devices WHERE id=?`, id).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // CreateBindCode 生成绑定码。
+//
+// deviceID>0 时必须指向一台存在的设备；否则这张码永远没人能用，
+// 或者在设备被删除后变成一个语义不明的「指定码」。
 func (s *Store) CreateBindCode(ctx context.Context, code string, deviceID, ttlSeconds int64) error {
+	if deviceID < 0 {
+		return ErrNotFound
+	}
+	if deviceID > 0 {
+		ok, err := s.DeviceExists(ctx, deviceID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO bind_codes(code,device_id,expires_at) VALUES(?,?,?)`,
 		code, deviceID, Now()+ttlSeconds)
 	return err
@@ -2225,11 +2249,12 @@ func consumeBindCodeTx(ctx context.Context, tx *sql.Tx, code, deviceKey string, 
 	// device_id=0 是通用邀请码，谁都能用；非 0 只允许码上指定的设备。
 	if owner != 0 {
 		var existingKey string
+		// 查不到设备（已被删除/从未存在）同样视为「码不属于这台设备」。
+		// 以前只在 qerr==nil 时比较，设备行不存在时直接跳过检查，
+		// 任何设备都能拿一个指定设备的绑定码把自己绑成 bound。
 		if qerr := tx.QueryRowContext(ctx,
-			`SELECT device_key FROM devices WHERE id=?`, owner).Scan(&existingKey); qerr == nil {
-			if existingKey != deviceKey {
-				return ErrBindCodeMismatch
-			}
+			`SELECT device_key FROM devices WHERE id=?`, owner).Scan(&existingKey); qerr != nil || existingKey != deviceKey {
+			return ErrBindCodeMismatch
 		}
 	}
 	upd, uerr := tx.ExecContext(ctx,

@@ -53,12 +53,19 @@ jobs:
   # 本地不搭环境，见 AGENTS.md §8。
   check:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: edge/package-lock.json
 
       - name: 安装依赖
         run: npm ci --no-audit --no-fund
@@ -70,13 +77,14 @@ jobs:
         run: npm test
 
       - name: 打包检查（不部署）
-        run: npx --yes wrangler@4.158.0 deploy --dry-run --outdir=.wrangler/dry
+        run: npx --no-install wrangler deploy --dry-run --outdir=.wrangler/dry
 
   deploy:
     needs: check
     # PR 只跑检查，绝不部署
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       # 必需的三个 Secret 缺任何一个就整体跳过部署。
       # 否则仓库还没配置时，每次改 edge/ 都会在 main 上红一次。
@@ -111,12 +119,20 @@ jobs:
           echo "::warning::没有配置 ADMIN_PASSWORD——管理台将无法登录（绑定码不再能当管理台口令）。去 Settings → Secrets 加一个。"
 
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
         if: env.CONFIGURED == 'true'
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
         if: env.CONFIGURED == 'true'
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            edge/package-lock.json
+            admin/package-lock.json
 
       - name: 安装依赖
         if: env.CONFIGURED == 'true'
@@ -128,7 +144,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx --yes wrangler@4.158.0 d1 execute DB --remote --file=schema.sql
+        run: npx --no-install wrangler d1 execute DB --remote --file=schema.sql
 
       # 源清单是管理台维护的，CI 只读。读失败就让这一步红掉——
       # 以前吞掉错误会表现为"重建成功但一个频道都没有"，极难排查。
@@ -138,7 +154,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          npx --yes wrangler@4.158.0 d1 execute DB --remote --json \
+          npx --no-install wrangler d1 execute DB --remote --json \
             --command "SELECT id, name, url, ua, referer FROM sources WHERE enabled = 1 ORDER BY sort, id" \
             > sources.json
           # sources.json 里的 url 通常带账号密码。这个仓库是 public，
@@ -146,12 +162,12 @@ jobs:
           # 只数一下条数，既能看到"读到了几条"，又不泄露任何地址。
           echo "源清单条数：$(grep -o '"url"' sources.json | wc -l)"
           # 节目单至少隔 6 小时才刷：D1 免费版每天只给 10 万行写入
-          npx --yes wrangler@4.158.0 d1 execute DB --remote --json \
+          npx --no-install wrangler d1 execute DB --remote --json \
             --command "SELECT v FROM kv WHERE k = 'last_epg_at'" \
             > epg-state.json
           # 一次查询取两行：上次重建的统计（缩水护栏）+ 屏蔽清单（生成期过滤）。
           # 合成一条是为了不多花一次 D1 查询。
-          npx --yes wrangler@4.158.0 d1 execute DB --remote --json \
+          npx --no-install wrangler d1 execute DB --remote --json \
             --command "SELECT k, v FROM kv WHERE k IN ('last_build', 'blocked')" \
             > build-state.json
 
@@ -200,26 +216,36 @@ jobs:
 
       - name: 把生成失败的原因贴到运行摘要
         if: failure() && env.CONFIGURED == 'true'
+        working-directory: .
         run: |
-          echo "## ❌ 生成播放列表失败：线上仍在使用上一次的数据" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          tail -40 build.log >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "(没有 build.log)" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          # 公开摘要只放首条错误（截断 300 字符）；完整日志留在 Actions 运行日志里，
+          # 且 build.mjs 已对全部 console 输出统一脱敏，避免 URL 凭据进摘要。
+          {
+            echo "## ❌ 生成播放列表失败：线上仍在使用上一次的数据"
+            echo ""
+            echo '```'
+            if [ -s build.log ]; then
+              grep -m1 -E '^::error|^生成失败|^\[EPG\]|FAIL|Error' build.log | cut -c1-300 || tail -n 1 build.log | cut -c1-300
+            else
+              echo "(没有 build.log)"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 灌数据
         if: env.CONFIGURED == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx --yes wrangler@4.158.0 d1 execute DB --remote --file=sql/seed.sql
+        run: npx --no-install wrangler d1 execute DB --remote --file=sql/seed.sql
 
       - name: 灌节目单
         if: env.CONFIGURED == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx --yes wrangler@4.158.0 d1 execute DB --remote --file=sql/epg.sql
+        run: npx --no-install wrangler d1 execute DB --remote --file=sql/epg.sql
 
       - name: 回写源状态与重建信息
         if: env.CONFIGURED == 'true'
@@ -227,8 +253,8 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          npx --yes wrangler@4.158.0 d1 execute DB --remote --file=sql/source-status.sql
-          npx --yes wrangler@4.158.0 d1 execute DB --remote --file=sql/meta.sql
+          npx --no-install wrangler d1 execute DB --remote --file=sql/source-status.sql
+          npx --no-install wrangler d1 execute DB --remote --file=sql/meta.sql
 
       # 把「这次到底灌进去多少」写进运行摘要。
       #
@@ -242,7 +268,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          npx --yes wrangler@4.158.0 d1 execute DB --remote --json \
+          npx --no-install wrangler d1 execute DB --remote --json \
             --command "SELECT (SELECT COUNT(*) FROM channels) AS channels, (SELECT COUNT(*) FROM streams) AS streams, (SELECT COUNT(*) FROM sources) AS sources, (SELECT v FROM kv WHERE k='channels_version') AS version" \
             > /tmp/counts.json 2>/tmp/counts.err || true
           {
@@ -282,14 +308,17 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          REPO_SLUG: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
         # --var 把「哪个仓库/工作流/分支」写进 Worker 的环境变量：
         # 管理台的「立即重建」要按这个去 dispatch，以前是代码里写死仓库名，
         # fork 出去的人点了必然 404。这里用 CI 的真实仓库，fork 不用改代码。
         run: |
-          npx --yes wrangler@4.158.0 deploy \
-            --var GITHUB_REPO:${{ github.repository }} \
-            --var GITHUB_WORKFLOW:edge-deploy.yml \
-            --var GITHUB_REF:${{ github.ref_name }}
+          set -euo pipefail
+          npx --no-install wrangler deploy \
+            --var "GITHUB_REPO:${REPO_SLUG}" \
+            --var "GITHUB_WORKFLOW:edge-deploy.yml" \
+            --var "GITHUB_REF:${REF_NAME}"
 
       # 放在 deploy 之后：Worker 不存在时 secret put 会失败。
       # 每次覆盖写入，改 Secret 就生效，不需要额外操作。
@@ -299,7 +328,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           BIND_CODE: ${{ secrets.BIND_CODE }}
-        run: printf '%s' "$BIND_CODE" | npx --yes wrangler@4.158.0 secret put BIND_CODE
+        run: printf '%s' "$BIND_CODE" | npx --no-install wrangler secret put BIND_CODE
 
       # 管理台口令。必须配：绑定码已经不能当管理台口令了（6 位数字太弱），
       # 没配的话管理台登不进去——deploy job 开头会打一条 warning。
@@ -310,7 +339,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
         # printf 不加换行，echo 会多一个：口令末尾多 \n 是登录失败的头号原因
-        run: printf '%s' "$ADMIN_PASSWORD" | npx --yes wrangler@4.158.0 secret put ADMIN_PASSWORD
+        run: printf '%s' "$ADMIN_PASSWORD" | npx --no-install wrangler secret put ADMIN_PASSWORD
 
       # 可选：管理台入口路径。配了之后只有 /<这个名字> 能打开管理台，
       # 根路径与 /admin.html 一律 404（扫描器拿不到登录页）。
@@ -325,7 +354,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ADMIN_PATH: ${{ secrets.ADMIN_PATH }}
-        run: printf '%s' "$ADMIN_PATH" | npx --yes wrangler@4.158.0 secret put ADMIN_PATH
+        run: printf '%s' "$ADMIN_PATH" | npx --no-install wrangler secret put ADMIN_PATH
 
       # 可选：配了它，管理台才有「立即重建」按钮。
       #
@@ -338,4 +367,4 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}
-        run: printf '%s' "$GH_TOKEN" | npx --yes wrangler@4.158.0 secret put GITHUB_DISPATCH_TOKEN
+        run: printf '%s' "$GH_TOKEN" | npx --no-install wrangler secret put GITHUB_DISPATCH_TOKEN

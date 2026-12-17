@@ -7,10 +7,12 @@ export {
   API_PREFIX,
   setApiErrorNotifier,
   setUnauthorizedHandler,
+  raiseUnauthorized,
+  ADMIN_TOKEN_KEY,
   adminToken,
   setAdminToken,
 } from './http'
-export { mockEnabled } from './mock'
+export { mockEnabled } from './mockMode'
 export * as systemApi from './modules/system'
 export * as sourcesApi from './modules/sources'
 export * as channelsApi from './modules/channels'

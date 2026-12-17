@@ -44,7 +44,10 @@ function normalizeChannelPage(raw: unknown): ChannelPage {
  * silent：频道页 / EPG 映射页都有 `error` 态，概览页用 `Promise.allSettled` 兜底，
  * 再弹全局红条只会把页内那个带「重试」的提示盖住。
  */
-export async function listChannels(query: ChannelQuery = {}): Promise<ChannelPage> {
+export async function listChannels(
+  query: ChannelQuery = {},
+  opts?: { signal?: AbortSignal },
+): Promise<ChannelPage> {
   const raw = await http.get<unknown>(
     'channels',
     {
@@ -54,7 +57,7 @@ export async function listChannels(query: ChannelQuery = {}): Promise<ChannelPag
       page: query.page ?? 1,
       size: query.size ?? 20,
     },
-    { silent: true },
+    { silent: true, signal: opts?.signal },
   )
   return normalizeChannelPage(raw)
 }

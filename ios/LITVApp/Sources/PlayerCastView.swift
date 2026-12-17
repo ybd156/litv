@@ -15,14 +15,24 @@ struct PlayerCastSheet: View {
     let onCast: (DlnaRenderer) async -> Void
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
                 if castLoading {
-                    Text("正在搜索可投屏设备…").foregroundColor(.gray)
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("正在搜索可投屏设备…").foregroundColor(.gray)
+                    }
+                    .listRowBackground(Color.clear)
                 } else if renderers.isEmpty {
-                    Text("没找到可投屏的设备\n确认电视/盒子已开机，且和 NAS 在同一个局域网")
-                        .foregroundColor(.gray)
-                        .font(.system(size: 13))
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("没找到可投屏的设备\n确认电视/盒子已开机，且和 NAS 在同一个局域网")
+                            .foregroundColor(.gray)
+                            .font(.system(size: 13))
+                        Button("重新搜索") { Task { await onReload() } }
+                            .font(.caption)
+                            .frame(minHeight: 44)
+                    }
+                    .listRowBackground(Color.clear)
                 }
                 ForEach(renderers) { r in
                     Button {
@@ -34,7 +44,10 @@ struct PlayerCastSheet: View {
                                 Text(r.model).font(.caption).foregroundColor(.gray)
                             }
                         }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
+                    .accessibilityLabel("投屏到 \(r.name)\(r.model.isEmpty ? "" : "，\(r.model)")")
                 }
                 if let tip = castTip {
                     Text(tip).font(.caption).foregroundColor(.orange)
@@ -46,13 +59,18 @@ struct PlayerCastSheet: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
                         Task { await onReload() }
-                    } label: { Image(systemName: "arrow.clockwise") }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .disabled(castLoading)
+                    .accessibilityLabel("重新搜索可投屏设备")
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("关闭") { showCast = false }
+                        .frame(minWidth: 44, minHeight: 44)
                 }
             }
         }
-        .navigationViewStyle(.stack)
     }
 }

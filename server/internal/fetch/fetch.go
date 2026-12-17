@@ -44,6 +44,13 @@ func redactURL(raw string) string {
 	return u.String()
 }
 
+// RedactURL 是对外暴露的脱敏版本：只保留 scheme + host + path，
+// 丢掉 query、fragment 与 userinfo。统计/诊断输出引用上游 URL 时必须先过它。
+func RedactURL(raw string) string { return redactURL(raw) }
+
+// SafeErr 是对外暴露的脱敏错误包装：把 *url.Error 中的完整 URL 换掉。
+func SafeErr(err error) error { return safeErr(err) }
+
 // safeErr 把 *url.Error 里的 URL 换成脱敏形式；其它错误原样返回。
 //
 // net/http 的传输错误几乎都是 *url.Error，而它的 Error() 会**原样带出完整 URL**

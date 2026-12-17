@@ -26,6 +26,27 @@ type Renderer struct {
 
 const ssdpMulticast = "239.255.255.250:1900"
 
+// SSDP 应答来自局域网里的任意主机，属于不可信输入：
+//   - LOCATION 收集设上限，避免伪造应答撑爆内存；
+//   - describe 扇出设上限与并发上限，避免「每个伪造 LOCATION 一个 goroutine +
+//     3s HTTP + 1MB body」被放大成资源耗尽。
+const (
+	maxSSDPLocations    = 128
+	maxDescribeFanout   = 32
+	describeConcurrency = 8
+	describeBodyLimit   = 1 << 20
+	describeTimeout     = 3 * time.Second
+	soapTimeout         = 8 * time.Second
+)
+
+// dlnaHTTPClient 复用一个带 safedial 策略的 Transport：
+//   - describe 与 soapCall 共用连接池，连续投屏操作（SetURI→Play→Stop）
+//     可以复用同一条 TCP 连接，不再每次新建 Transport 留下一堆空闲连接；
+//   - 连接策略仍然拒绝本机/链路本地/元数据端点（默认档放行 LAN RFC1918）。
+var dlnaHTTPClient = &http.Client{
+	Transport: safedial.DefaultPolicy().Transport(),
+}
+
 // avTransportType 是投屏需要的服务类型。
 const avTransportType = "urn:schemas-upnp-org:service:AVTransport:1"
 
@@ -84,7 +105,8 @@ func DiscoverRenderers(ctx context.Context, timeout time.Duration) ([]Renderer, 
 		if err != nil {
 			break // 超时即结束
 		}
-		if loc := headerValue(string(buf[:n]), "location"); loc != "" {
+		if loc := strings.TrimSpace(headerValue(string(buf[:n]), "location")); loc != "" &&
+			(len(locations) < maxSSDPLocations || locations[loc]) {
 			locations[loc] = true
 		}
 		if time.Now().After(deadline) {
@@ -96,22 +118,48 @@ func DiscoverRenderers(ctx context.Context, timeout time.Duration) ([]Renderer, 
 		return []Renderer{}, nil
 	}
 
-	// 并发拉设备描述，避免设备多时串行等待
-	//
-	// cli 也接 safedial 默认策略：location 来自**局域网里别人的 SSDP 应答**，
-	// 是最典型的"不可信输入指向一个 URL"。默认档放行 RFC1918（投屏设备必然在 LAN），
-	// 但拒绝本机/链路本地/元数据端点。
+	out := describeLocations(ctx, dlnaHTTPClient, locations)
+
+	// 按名字排序，界面列表稳定
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j].Name < out[i].Name {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out, nil
+}
+
+// describeLocations 以有界扇出（最多 maxDescribeFanout 个 LOCATION，
+// 最多 describeConcurrency 个并发）拉取设备描述并去重。
+func describeLocations(ctx context.Context, cli *http.Client, locations map[string]bool) []Renderer {
+	locs := make([]string, 0, len(locations))
+	for loc := range locations {
+		if len(locs) >= maxDescribeFanout {
+			break
+		}
+		locs = append(locs, loc)
+	}
+
 	var (
 		mu   sync.Mutex
 		wg   sync.WaitGroup
 		out  []Renderer
-		cli  = &http.Client{Timeout: 3 * time.Second, Transport: safedial.DefaultPolicy().Transport()}
 		seen = map[string]bool{}
+		sem  = make(chan struct{}, describeConcurrency)
 	)
-	for loc := range locations {
+	for _, loc := range locs {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return out
+		}
 		wg.Add(1)
 		go func(loc string) {
 			defer wg.Done()
+			defer func() { <-sem }()
 			r, err := describe(ctx, cli, loc)
 			if err != nil || r == nil {
 				return
@@ -125,16 +173,7 @@ func DiscoverRenderers(ctx context.Context, timeout time.Duration) ([]Renderer, 
 		}(loc)
 	}
 	wg.Wait()
-
-	// 按名字排序，界面列表稳定
-	for i := 0; i < len(out); i++ {
-		for j := i + 1; j < len(out); j++ {
-			if out[j].Name < out[i].Name {
-				out[i], out[j] = out[j], out[i]
-			}
-		}
-	}
-	return out, nil
+	return out
 }
 
 // deviceDescription 只取我们需要的字段。
@@ -154,7 +193,9 @@ type deviceDescription struct {
 
 // describe 拉 LOCATION 指向的 XML，解析出名字和 AVTransport 控制地址。
 func describe(ctx context.Context, cli *http.Client, location string) (*Renderer, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
+	rctx, cancel := context.WithTimeout(ctx, describeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodGet, location, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +204,7 @@ func describe(ctx context.Context, cli *http.Client, location string) (*Renderer
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, describeBodyLimit))
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +280,9 @@ func soapCall(ctx context.Context, controlURL, action, inner string) error {
 		`<s:Body><u:` + action + ` xmlns:u="` + avTransportType + `">` +
 		inner + `</u:` + action + `></s:Body></s:Envelope>`
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, controlURL, strings.NewReader(body))
+	rctx, cancel := context.WithTimeout(ctx, soapTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, controlURL, strings.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -248,12 +291,8 @@ func soapCall(ctx context.Context, controlURL, action, inner string) error {
 
 	// 出站也接 safedial 的默认策略：投屏目标一定是 LAN 设备（RFC1918 放行），
 	// 但绝不该是本机/链路本地/元数据端点。白名单（api.rendererTrusted）
-	// 是第一道闸，这里是第二道——两道都不能少。
-	cli := &http.Client{
-		Timeout:   8 * time.Second,
-		Transport: safedial.DefaultPolicy().Transport(),
-	}
-	resp, err := cli.Do(req)
+	// 是第一道闸，这里是第二道——两道都不能少。复用包级客户端连接池。
+	resp, err := dlnaHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}

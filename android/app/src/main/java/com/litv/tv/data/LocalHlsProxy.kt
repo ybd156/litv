@@ -11,7 +11,10 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 /**
  * 极简本地 HLS 代理，只服务内置源（央视频）。
@@ -90,9 +93,21 @@ object LocalHlsProxy {
     /** 线路地址缓存：bkliveinfo 不能每 2 秒调一次，会被限流。 */
     private data class CachedLine(val url: String, val at: Long)
 
+    /** 单次请求的不可变目标上下文：UA/Referer 跟着 URL 会话走，不再放全局字段。 */
+    private data class TargetContext(val userAgent: String, val referer: String?)
+
+    private val BUILTIN_CONTEXT = TargetContext(UA_PROXY, null)
+
+    /** 每进程随机 secret：所有本地代理路径都必须带 /p/<secret>/ 前缀。 */
+    private val processSecret: String = LocalProxySecurity.newSecret()
+    private val secretPrefix: String get() = "/p/$processSecret"
+
+    private const val MAX_RESPONSE_REDIRECTS = LocalProxySecurity.MAX_REDIRECTS
+
     private val cache = ConcurrentHashMap<Long, CachedM3u8>()
     private val lineCache = ConcurrentHashMap<Long, CachedLine>()
-    private val pool = Executors.newFixedThreadPool(6)
+    @Volatile private var pool: ExecutorService? = null
+    @Volatile private var acceptExecutor: ExecutorService? = null
 
     /**
      * 全代理共用**一个** OkHttpClient —— 这是分片流畅的前提。
@@ -115,6 +130,9 @@ object LocalHlsProxy {
             //   宁可 20 秒超时让播放器早点重试，也不要一次耗死整个预算。
             .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
+            // 重定向必须逐跳校验白名单，不能交给 OkHttp 自动跟随。
+            .followRedirects(false)
+            .followSslRedirects(false)
             // 连接池：默认 5 个空闲连接 / 5 分钟，这里放宽一点，够 27 个台 + 主备线路
             .connectionPool(okhttp3.ConnectionPool(8, 5, java.util.concurrent.TimeUnit.MINUTES))
             .build()
@@ -139,19 +157,32 @@ object LocalHlsProxy {
             if (running && port > 0) return port
             return runCatching {
                 val ss = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+                val requestPool = Executors.newFixedThreadPool(6) { r ->
+                    Thread(r, "hls-proxy-worker").apply { isDaemon = true }
+                }
+                val acceptPool = Executors.newSingleThreadExecutor { r ->
+                    Thread(r, "hls-proxy-accept").apply { isDaemon = true }
+                }
+                pool = requestPool
+                acceptExecutor = acceptPool
+                prefetchPool = Executors.newFixedThreadPool(SegmentPrefetch.MAX_PARALLEL) { r ->
+                    Thread(r, "hls-proxy-prefetch").apply { isDaemon = true }
+                }
                 serverSocket = ss
                 port = ss.localPort
                 running = true
-                Thread({
+                acceptPool.execute {
                     while (running) {
                         val s = runCatching { ss.accept() }.getOrNull() ?: break
-                        pool.execute { handle(s) }
+                        val submitted = runCatching { requestPool.execute { handle(s) } }.isSuccess
+                        if (!submitted) runCatching { s.close() }
                     }
-                }, "hls-proxy-accept").apply { isDaemon = true }.start()
+                }
                 Log.i(TAG, "本地 HLS 代理已启动，端口 $port")
                 port
             }.getOrElse { e ->
                 Log.w(TAG, "启动失败: ${e.message}")
+                stop()
                 0
             }
         }
@@ -161,7 +192,7 @@ object LocalHlsProxy {
     fun urlFor(channelId: Long): String? {
         val p = ensureStarted()
         if (p <= 0) return null
-        return "http://127.0.0.1:$p/ch/$channelId.m3u8"
+        return "http://127.0.0.1:$p$secretPrefix/ch/$channelId.m3u8"
     }
 
     /**
@@ -177,7 +208,7 @@ object LocalHlsProxy {
     fun replayUrlFor(channelId: Long, startSec: Long, endSec: Long): String? {
         val p = ensureStarted()
         if (p <= 0) return null
-        return "http://127.0.0.1:$p/rp/$channelId/$startSec/$endSec.m3u8"
+        return "http://127.0.0.1:$p$secretPrefix/rp/$channelId/$startSec/$endSec.m3u8"
     }
 
     /**
@@ -332,7 +363,7 @@ object LocalHlsProxy {
         }
 
         val text = try {
-            fetchTextSmart(realUrl)
+            fetchTextSmart(realUrl, BUILTIN_CONTEXT, LocalProxySecurity.CCTV_ALLOWED_HOSTS)
         } catch (e: Throwable) {
             Log.w(TAG, "回看 playlist 拉取失败 from=$from：" + e.javaClass.simpleName + ": " + e.message)
             return 0L
@@ -344,8 +375,8 @@ object LocalHlsProxy {
         val rw = PlaylistRewrite.rewrite(
             text = text,
             playlistUrl = realUrl,
-            segPrefix = "/seg/",
-            tagUriPrefix = "/rawfile/",
+            segPrefix = "$secretPrefix/seg/",
+            tagUriPrefix = "$secretPrefix/file/",
             encode = ::b64enc,
         )
         val windowSec = runCatching {
@@ -364,12 +395,39 @@ object LocalHlsProxy {
     }
 
     fun stop() {
-        running = false
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        port = 0
-        cache.clear()
-        synchronized(replaySessions) { replaySessions.clear() }
+        synchronized(this) {
+            running = false
+            runCatching { serverSocket?.close() }
+            serverSocket = null
+            port = 0
+            acceptExecutor?.shutdownNow()
+            acceptExecutor = null
+            pool?.shutdownNow()
+            pool = null
+            prefetchPool?.shutdownNow()
+            prefetchPool = null
+            keeper?.shutdownNow()
+            keeper = null
+            rawKeeperStarted = false
+            rawActiveUrl = null
+            rawActiveSession = null
+            rawActiveAt = 0L
+            cache.clear()
+            lineCache.clear()
+            synchronized(replaySessions) { replaySessions.clear() }
+            synchronized(segCache) { segCache.clear() }
+            synchronized(rawSessions) { rawSessions.clear() }
+            synchronized(rawCache) { rawCache.clear() }
+            synchronized(rawWindows) { rawWindows.clear() }
+            synchronized(rawSegCache) { rawSegCache.clear() }
+            rawRefreshInFlight.clear()
+            segInFlight.clear()
+            segPrefetched.clear()
+            lastPlaylistLogAt.clear()
+            curChannelId = 0L
+            needRotateLine = false
+            fail403.set(0)
+        }
     }
 
     // ---------------------------------------------------------------- 处理
@@ -380,34 +438,45 @@ object LocalHlsProxy {
                 c.soTimeout = 20000
                 val input = c.getInputStream().bufferedReader()
                 val requestLine = input.readLine() ?: return@use
-                // 读请求头并记下 UA/Referer —— 通用代理（自建源）要原样带给源站，
-                // 很多源站按 UA 返回不同清单甚至 403。
+                // 请求头读完即丢：目标 UA/Referer 已绑定在带 secret 的会话 URL 上，
+                // 不再用全局 @Volatile 字段，也不信任本地请求里的头。
                 while (true) {
                     val line = input.readLine() ?: break
                     if (line.isEmpty()) break
-                    val lower = line.lowercase()
-                    when {
-                        lower.startsWith("user-agent:") ->
-                            reqUa = line.substringAfter(':').trim().ifBlank { "qqlive" }
-                        lower.startsWith("referer:") ->
-                            reqReferer = line.substringAfter(':').trim()
-                    }
                 }
-                val path = requestLine.split(' ').getOrNull(1) ?: return@use
+                val method = requestMethod(requestLine)
+                if (method != "GET" && method != "HEAD") {
+                    val out = c.getOutputStream()
+                    writeStatus(out, 405, "method not allowed")
+                    return@use
+                }
+                val rawPath = requestLine.split(' ').getOrNull(1) ?: return@use
+                val prefix = secretPrefix
+                val authed = rawPath.length > prefix.length + 1 &&
+                    LocalProxySecurity.secretEquals(rawPath.substring(0, prefix.length), prefix) &&
+                    rawPath[prefix.length] == '/'
                 // ★ 只打「方法 + 路由类别 + 长度」。
                 //   原来打 `requestLine.take(80)`：`/raw/<base64>` 的前 80 字符里
                 //   就藏着源站地址前缀（base64 可逆），等于把用户私有源站写进 logcat。
-                Log.i(TAG, "REQ " + requestMethod(requestLine) + " " + routeKind(path) + " len=" + requestLine.length)
                 val out = BufferedOutputStream(c.getOutputStream())
+                if (!authed) {
+                    Log.w(TAG, "REQ rejected: missing or bad local proxy secret")
+                    writeStatus(out, 403, "forbidden")
+                    runCatching { out.flush() }
+                    return@use
+                }
+                val path = rawPath.substring(prefix.length)
+                Log.i(TAG, "REQ $method " + routeKind(path) + " len=" + requestLine.length)
                 when {
                     path.startsWith("/ch/") -> servePlaylist(path, out)
                     path.startsWith("/rp/") -> serveReplay(path, out)
                     path.startsWith("/seg/") -> serveSegment(path, out)
-                    // 密钥 / fMP4 init 段：只透传，不进分片缓存、不预取。
-                    path.startsWith("/rawfile/") -> serveRawFile(path, out)
+                    // 内置源密钥 / fMP4 init 段：只透传，不进分片缓存、不预取。
+                    path.startsWith("/file/") -> serveBuiltinFile(path, out)
                     // 通用 HLS 代理：自建源也走本地，才能预取分片 + 缓存 + 复用连接。
                     path.startsWith("/raw/") -> serveRaw(path, out)
                     path.startsWith("/rawseg/") -> serveRawSeg(path, out)
+                    path.startsWith("/rawfile/") -> serveRawFile(path, out)
                     else -> writeStatus(out, 404, "not found")
                 }
                 runCatching { out.flush() }
@@ -427,6 +496,7 @@ object LocalHlsProxy {
      */
     private fun routeKind(path: String): String = when {
         path.startsWith("/seg/") -> "seg"
+        path.startsWith("/file/") -> "file"
         path.startsWith("/rawseg/") -> "rawseg"
         path.startsWith("/rawfile/") -> "rawfile"
         path.startsWith("/raw/") -> "raw"
@@ -449,10 +519,74 @@ object LocalHlsProxy {
      *
      * 只处理 HLS（m3u8）；其它格式调用方回退直连。
      */
-    @Volatile private var reqUa: String = "qqlive"
-    @Volatile private var reqReferer: String? = null
+    /** 一个自建源播放会话：不可变 UA/Referer + 由当前播放源登记的 host 白名单。 */
+    private class RawSession(
+        val id: String,
+        val rootUrl: String,
+        val ctx: TargetContext,
+        rootHost: String,
+        var lastUsedAt: Long,
+    ) {
+        val allowedHosts: MutableSet<String> = ConcurrentHashMap.newKeySet<String>().apply { add(rootHost) }
+    }
 
-    private val rawCache = ConcurrentHashMap<String, CachedM3u8>()
+    private const val RAW_SESSION_MAX = 16
+    private const val RAW_SESSION_TTL_MS = 6 * 60 * 60 * 1000L
+    private const val RAW_CACHE_MAX = 64
+    private const val RAW_CACHE_TTL_MS = 5 * 60 * 1000L
+
+    private val rawSessions = object : LinkedHashMap<String, RawSession>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RawSession>): Boolean =
+            size > RAW_SESSION_MAX
+    }
+
+    /** 有界（LRU 64 条）+ 过期（5 分钟）：原是无界 ConcurrentHashMap。 */
+    private val rawCache = object : LinkedHashMap<String, CachedM3u8>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedM3u8>): Boolean =
+            size > RAW_CACHE_MAX
+    }
+
+    private fun rawCacheGet(key: String): CachedM3u8? = synchronized(rawCache) {
+        val c = rawCache[key] ?: return null
+        if (System.currentTimeMillis() - c.at > RAW_CACHE_TTL_MS) {
+            rawCache.remove(key)
+            null
+        } else {
+            c
+        }
+    }
+
+    private fun rawCachePut(key: String, value: CachedM3u8) {
+        val now = System.currentTimeMillis()
+        synchronized(rawCache) {
+            rawCache[key] = value
+            // 顺手清掉过期项，避免低频播放时缓存一直被旧条目占着。
+            val it = rawCache.entries.iterator()
+            while (it.hasNext()) {
+                if (now - it.next().value.at > RAW_CACHE_TTL_MS) it.remove()
+            }
+        }
+    }
+
+    private fun requestContextOf(headers: Map<String, String>): TargetContext {
+        val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value?.trim()?.takeIf { it.isNotEmpty() }?.take(512) ?: UA_PROXY
+        val referer = headers.entries.firstOrNull {
+            it.key.equals("Referer", ignoreCase = true) || it.key.equals("Referrer", ignoreCase = true)
+        }?.value?.trim()?.takeIf { it.isNotEmpty() }?.take(2048)
+        return TargetContext(ua, referer)
+    }
+
+    private fun sessionOf(sid: String): RawSession? = synchronized(rawSessions) {
+        val s = rawSessions[sid] ?: return null
+        val now = System.currentTimeMillis()
+        if (now - s.lastUsedAt > RAW_SESSION_TTL_MS) {
+            rawSessions.remove(sid)
+            return null
+        }
+        s.lastUsedAt = now
+        s
+    }
 
     /**
      * 每条自建源清单的「加深窗口」。
@@ -480,36 +614,69 @@ object LocalHlsProxy {
         String(Base64.decode(s, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING), Charsets.UTF_8)
     }.getOrNull()
 
-    /** 对外暴露：把任意 m3u8 地址包装成本地代理地址。 */
-    fun rawUrlFor(m3u8Url: String): String? {
+    /**
+     * 对外暴露：把任意 m3u8 地址包装成本地代理地址。
+     *
+     * headers 中的 User-Agent / Referer 会固化到本次会话，后续清单/分片/密钥请求
+     * 全部使用这一份不可变上下文，并发切台也不会互相覆盖。
+     */
+    fun rawUrlFor(m3u8Url: String, headers: Map<String, String> = emptyMap()): String? {
+        val parsed = LocalProxySecurity.parseHttpUrl(m3u8Url) ?: return null
         val port = ensureStarted()
         if (port <= 0) return null
-        return "http://127.0.0.1:$port/raw/" + b64enc(m3u8Url) + ".m3u8"
+        val ctx = requestContextOf(headers)
+        val now = System.currentTimeMillis()
+        val session = synchronized(rawSessions) {
+            val expired = rawSessions.entries.filter { now - it.value.lastUsedAt > RAW_SESSION_TTL_MS }
+            expired.forEach { rawSessions.remove(it.key) }
+            val existing = rawSessions.values.firstOrNull { it.rootUrl == m3u8Url && it.ctx == ctx }
+            if (existing != null) {
+                existing.lastUsedAt = now
+                existing
+            } else {
+                val s = RawSession(LocalProxySecurity.newSessionId(), m3u8Url, ctx, parsed.host, now)
+                rawSessions[s.id] = s
+                s
+            }
+        }
+        return "http://127.0.0.1:$port$secretPrefix/raw/${session.id}/" + b64enc(m3u8Url) + ".m3u8"
     }
 
     private fun serveRaw(path: String, out: OutputStream) {
-        val enc = path.removePrefix("/raw/").substringBefore('?').substringBeforeLast('.')
+        val rest = path.removePrefix("/raw/").substringBefore('?')
+        val sid = rest.substringBefore('/', "")
+        val enc = rest.substringAfter('/', "").removeSuffix(".m3u8")
+        val session = sessionOf(sid)
+        if (session == null) {
+            writeStatus(out, 404, "unknown raw session")
+            return
+        }
         val realUrl = b64dec(enc)
         if (realUrl.isNullOrBlank()) {
             writeStatus(out, 400, "bad raw url")
             return
         }
+        if (LocalProxySecurity.validateHttpUrl(realUrl, session.allowedHosts) == null) {
+            writeStatus(out, 403, "target not allowed")
+            return
+        }
+        val cacheKey = "${session.id}|$realUrl"
         // 有播放器在要这条清单 → 保活线程开始提前刷新它
-        markRawActive(realUrl)
+        markRawActive(session, cacheKey, realUrl)
 
-        val cached = rawCache[realUrl]
+        val cached = rawCacheGet(cacheKey)
         // ★ 2026-11-24 第二轮：**有缓存就立刻给，永不阻塞**。
         //   实测（23:11–23:15）源站清单会整段挂住 20 秒（「清单拉取失败 20022ms」），
         //   而这一版之前「缓存超过 8 秒就阻塞重拉」——播放器于是跟着等 20 秒，
         //   缓冲区 22 秒被抽干，画面停 50 秒以上。
         //   清单只是「现在有哪些分片」，晚几秒的清单照样能播；真正要新鲜的是分片。
         if (cached != null) {
-            refreshRawAsync(realUrl)
+            refreshRawAsync(session, cacheKey, realUrl)
             logPlaylistStats("raw(缓存)", cached.text, fetchMs = -1L)
             writeBody(out, cached.text.toByteArray(Charsets.UTF_8), "application/vnd.apple.mpegurl")
             return
         }
-        val fresh = fetchAndRewriteRaw(realUrl)
+        val fresh = fetchAndRewriteRaw(session, cacheKey, realUrl)
         if (fresh != null) {
             writeBody(out, fresh.toByteArray(Charsets.UTF_8), "application/vnd.apple.mpegurl")
             return
@@ -521,21 +688,25 @@ object LocalHlsProxy {
     private val rawRefreshInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /** 后台刷新：有缓存时走这里，绝不让调用方等源站。 */
-    private fun refreshRawAsync(realUrl: String) {
-        val c = rawCache[realUrl]
+    private fun refreshRawAsync(session: RawSession, cacheKey: String, realUrl: String) {
+        val c = rawCacheGet(cacheKey)
         val age = if (c == null) Long.MAX_VALUE else System.currentTimeMillis() - c.at
         if (age < RAW_KEEPALIVE_MS) return
-        if (!rawRefreshInFlight.add(realUrl)) return
+        if (!rawRefreshInFlight.add(cacheKey)) return
+        val executor = prefetchPool ?: run {
+            rawRefreshInFlight.remove(cacheKey)
+            return
+        }
         val submitted = runCatching {
-            prefetchPool.execute {
+            executor.execute {
                 try {
-                    fetchAndRewriteRaw(realUrl)
+                    fetchAndRewriteRaw(session, cacheKey, realUrl)
                 } finally {
-                    rawRefreshInFlight.remove(realUrl)
+                    rawRefreshInFlight.remove(cacheKey)
                 }
             }
         }.isSuccess
-        if (!submitted) rawRefreshInFlight.remove(realUrl)
+        if (!submitted) rawRefreshInFlight.remove(cacheKey)
     }
 
 
@@ -545,7 +716,7 @@ object LocalHlsProxy {
      * 单独抽出来是为了让「阻塞路径」和「保活线程」用同一份逻辑，
      * 不出现两套改写规则（以前内置源/自建源/回看各写一遍，已经吃过亏）。
      */
-    private fun fetchAndRewriteRaw(realUrl: String): String? {
+    private fun fetchAndRewriteRaw(session: RawSession, cacheKey: String, realUrl: String): String? {
         val t0 = System.currentTimeMillis()
         // ★ 超时给足但**别给成 10+10=20 秒**：实测源站会整段挂住，
         //   20 秒的连接+读取叠加直接把播放器缓冲抽干（真机 23:11 出现
@@ -554,47 +725,69 @@ object LocalHlsProxy {
         // ★ 2026-11-26 再收紧到 2.5+4 秒：保活线程每 3 秒就会重试，一次挂 10 秒纯属浪费——
         //   调用方（serveRaw）本来就优先回缓存，早失败反而让下一轮更早成功。
         val text = runCatching {
-            fetchText(realUrl, reqUa, timeoutMs = 2_500, readMs = 4_000)
+            fetchText(
+                realUrl,
+                session.ctx,
+                timeoutMs = 2_500,
+                readMs = 4_000,
+                allowedHosts = session.allowedHosts,
+            )
         }.getOrNull()
         if (text.isNullOrBlank()) {
             PlayLog.w(TAG, "清单拉取失败 ${System.currentTimeMillis() - t0}ms")
             return null
         }
-        // 与内置源/回看共用同一份改写规则：媒体行 → /rawseg/，
-        // KEY / MAP 的 URI → /rawfile/（不经这一步，加密源与 fMP4 源全都播不了）。
+        // 播放列表里新出现的媒体 CDN：只登记公网 host（不接收内网/环回），
+        // 后续分片/密钥请求仍会被白名单重新校验。
+        registerPlaylistHosts(session, text, realUrl)
+        val sid = session.id
+        // 与内置源/回看共用同一份改写规则：媒体行 → /rawseg/{sid}/，
+        // KEY / MAP 的 URI → /rawfile/{sid}/（不经这一步，加密源与 fMP4 源全都播不了）。
         val rw = PlaylistRewrite.rewrite(
             text = text,
             playlistUrl = realUrl,
-            segPrefix = "/rawseg/",
-            tagUriPrefix = "/rawfile/",
+            segPrefix = "$secretPrefix/rawseg/$sid/",
+            tagUriPrefix = "$secretPrefix/rawfile/$sid/",
             encode = ::b64enc,
         )
         // ★ 窗口加深度（2026-11-26）：源站只给 3 片 ≈ 17 秒，比 Exo 自建源档位的目标缓冲
         //   （22~32 秒）还短，缓冲永远攒不满 → 「重缓冲（已缓冲 141~460ms）」每分钟好几次。
         //   连续几次源站窗口首尾相接，按分片去重累积成 90 秒再回给播放器。
         val src = PlaylistStats.of(text)
-        val win = synchronized(rawWindows) { rawWindows.getOrPut(realUrl) { LiveWindow() } }
+        val win = synchronized(rawWindows) { rawWindows.getOrPut(cacheKey) { LiveWindow() } }
         val fresh = LiveWindow.parse(rw.text, src.sequence)
         val served = synchronized(win) {
             win.append(fresh)
             win.render()
         }
-        rawCache[realUrl] = CachedM3u8(served, System.currentTimeMillis(), realUrl)
+        rawCachePut(cacheKey, CachedM3u8(served, System.currentTimeMillis(), realUrl))
         // ★ 清单体检：`raw` 这条路径是自建源（客户端解析）实际在用的，
         //   不在这里记一行，`/ch/` 那边的体检日志在自建源上永远看不到。
         logPlaylistStats("raw 源", text, System.currentTimeMillis() - t0)
         logPlaylistStats("raw 送出", served, fetchMs = -1L)
         // ★ 预取窗口**尾部**：直播是滑动窗口，播放器从边缘往前播。
         //   旧实现写的是 segs.take(2)（最旧的两片），等于预取了它早就不用的东西。
-        prefetchWindow(rw.mediaUrls)
+        prefetchWindow(rw.mediaUrls, session)
         return served
+    }
+
+    private fun registerPlaylistHosts(session: RawSession, text: String, playlistUrl: String) {
+        val urls = runCatching { LocalProxySecurity.referencedUrls(text, playlistUrl) }.getOrNull() ?: return
+        for (u in urls) {
+            val t = LocalProxySecurity.parseHttpUrl(u) ?: continue
+            if (LocalProxySecurity.hostAllowed(t.host, session.allowedHosts)) continue
+            if (LocalProxySecurity.isPublicMediaHost(t.host)) session.allowedHosts.add(t.host)
+        }
     }
 
     // ---------------------------------------------------------------- 清单保活
 
     @Volatile private var rawActiveUrl: String? = null
+    @Volatile private var rawActiveRealUrl: String? = null
+    @Volatile private var rawActiveSession: RawSession? = null
     @Volatile private var rawActiveAt = 0L
     @Volatile private var rawKeeperStarted = false
+    @Volatile private var keeper: ScheduledExecutorService? = null
 
     /**
      * 记录「现在这条清单有人在播」，并按需启动保活线程。
@@ -602,33 +795,48 @@ object LocalHlsProxy {
      * 为什么要保活：源站清单慢是改不了的，但**什么时候拉**可以改。
      * 播放器来要时才拉 → 它必须等；后台每 3 秒拉一次 → 它每次都命中缓存。
      */
-    private fun markRawActive(url: String) {
-        rawActiveUrl = url
+    private fun markRawActive(session: RawSession, cacheKey: String, realUrl: String) {
+        rawActiveUrl = cacheKey
+        rawActiveRealUrl = realUrl
+        rawActiveSession = session
         rawActiveAt = System.currentTimeMillis()
         if (rawKeeperStarted) return
         synchronized(this) {
-            if (rawKeeperStarted) return
+            if (rawKeeperStarted || !running) return
             rawKeeperStarted = true
-            Thread({
-                while (true) {
-                    try {
-                        Thread.sleep(1_000)
-                        val u = rawActiveUrl ?: continue
-                        // 已经没人看了：别再打源站
-                        if (System.currentTimeMillis() - rawActiveAt > RAW_IDLE_MS) continue
-                        val c = rawCache[u]
-                        val age = if (c == null) Long.MAX_VALUE else System.currentTimeMillis() - c.at
-                        if (age >= RAW_KEEPALIVE_MS) {
-                            refreshRawAsync(u)
-                            rawKeepCount++
-                        }
-                    } catch (e: InterruptedException) {
-                        // 进程退出，线程跟着结束
-                    } catch (e: Throwable) {
-                        Log.w(TAG, "清单保活失败 " + e.javaClass.simpleName)
-                    }
-                }
-            }, "litv-raw-keeper").apply { isDaemon = true }.start()
+            val ex = Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "litv-raw-keeper").apply { isDaemon = true }
+            }
+            keeper = ex
+            val submitted = runCatching {
+                ex.scheduleWithFixedDelay({ keeperTick() }, 1_000L, 1_000L, TimeUnit.MILLISECONDS)
+            }.isSuccess
+            if (!submitted) {
+                ex.shutdownNow()
+                keeper = null
+                rawKeeperStarted = false
+            }
+        }
+    }
+
+    private fun keeperTick() {
+        if (!running) return
+        try {
+            val key = rawActiveUrl ?: return
+            val realUrl = rawActiveRealUrl ?: return
+            val session = rawActiveSession ?: return
+            // 已经没人看了：别再打源站
+            if (System.currentTimeMillis() - rawActiveAt > RAW_IDLE_MS) return
+            val c = rawCacheGet(key)
+            val age = if (c == null) Long.MAX_VALUE else System.currentTimeMillis() - c.at
+            if (age >= RAW_KEEPALIVE_MS) {
+                refreshRawAsync(session, key, realUrl)
+                rawKeepCount++
+            }
+        } catch (e: InterruptedException) {
+            // stop()/进程退出，线程跟着结束
+        } catch (e: Throwable) {
+            Log.w(TAG, "清单保活失败 " + e.javaClass.simpleName)
         }
     }
 
@@ -636,7 +844,7 @@ object LocalHlsProxy {
     @Volatile private var rawKeepCount = 0L
 
 
-    private val prefetchPool = Executors.newFixedThreadPool(SegmentPrefetch.MAX_PARALLEL)
+    @Volatile private var prefetchPool: ExecutorService? = null
 
     /** 正在拉的地址：避免「后台预取」和「播放器来要」重复打源站。 */
     private val segInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -653,52 +861,71 @@ object LocalHlsProxy {
      * 播放器是串行要分片的，串行就等于吞吐 = 1/单片耗时，缓冲永远填不满；
      * 并发 6 路后同样的源能跑出数倍吞吐，缓冲才有机会堆到 minBuffer。
      */
-    private fun prefetchWindow(segs: List<String>) {
+    private fun prefetchWindow(segs: List<String>, session: RawSession) {
+        val executor = prefetchPool ?: return
+        val keyed = segs.map { "${session.id}|$it" to it }
         val cached = synchronized(rawSegCache) { rawSegCache.keys.toSet() }
-        val todo = SegmentPrefetch.plan(segs, cached, segInFlight)
+        val todo = SegmentPrefetch.plan(keyed.map { it.first }, cached, segInFlight)
         if (todo.isEmpty()) return
-        for (url in todo) {
-            if (!segInFlight.add(url)) continue
+        for (key in todo) {
+            val url = keyed.firstOrNull { it.first == key }?.second ?: continue
+            if (!segInFlight.add(key)) continue
             val submitted = runCatching {
-                prefetchPool.execute {
+                executor.execute {
                     val t0 = System.currentTimeMillis()
                     try {
-                        val bytes = fetchBytesSmart(url)
+                        val bytes = fetchBytesSmart(
+                            url,
+                            session.ctx,
+                            allowedHosts = session.allowedHosts,
+                        )
                         val cost = System.currentTimeMillis() - t0
-                        synchronized(rawSegCache) { rawSegCache[url] = bytes }
-                        segPrefetched.add(url)
+                        synchronized(rawSegCache) { rawSegCache[key] = bytes }
+                        segPrefetched.add(key)
                         segHealth.onFetch(cost, ok = true)
                         Log.i(TAG, "预取分片 " + bytes.size / 1024 + "KB " + cost + "ms")
                     } catch (e: Throwable) {
                         segHealth.onFetch(System.currentTimeMillis() - t0, ok = false)
                         Log.w(TAG, "预取失败 " + e.javaClass.simpleName)
                     } finally {
-                        segInFlight.remove(url)
+                        segInFlight.remove(key)
                         segHealth.takeSummaryIfDue()?.let { PlayLog.w(TAG, it) }
                     }
                 }
             }.isSuccess
-            if (!submitted) segInFlight.remove(url)
+            if (!submitted) segInFlight.remove(key)
         }
     }
 
     private fun serveRawSeg(path: String, out: OutputStream) {
-        val enc = path.removePrefix("/rawseg/").substringBefore('?')
+        val rest = path.removePrefix("/rawseg/").substringBefore('?')
+        val sid = rest.substringBefore('/', "")
+        val enc = rest.substringAfter('/', "")
+        val session = sessionOf(sid)
+        if (session == null) {
+            writeStatus(out, 404, "unknown raw session")
+            return
+        }
         val real = b64dec(enc)
         if (real.isNullOrBlank()) {
             writeStatus(out, 400, "bad raw seg")
             return
         }
-        synchronized(rawSegCache) { rawSegCache[real] }?.let { hit ->
-            segHealth.onHit(fromPrefetch = segPrefetched.contains(real))
+        if (LocalProxySecurity.validateHttpUrl(real, session.allowedHosts) == null) {
+            writeStatus(out, 403, "target not allowed")
+            return
+        }
+        val cacheKey = "${session.id}|$real"
+        synchronized(rawSegCache) { rawSegCache[cacheKey] }?.let { hit ->
+            segHealth.onHit(fromPrefetch = segPrefetched.contains(cacheKey))
             writeBody(out, hit, "video/mp2t")
             return
         }
         // 预取正在拉这一片：短等一下它，别让两边各打一次源站。
         val waitUntil = System.currentTimeMillis() + WAIT_INFLIGHT_MS
-        while (segInFlight.contains(real) && System.currentTimeMillis() < waitUntil) {
+        while (segInFlight.contains(cacheKey) && System.currentTimeMillis() < waitUntil) {
             Thread.sleep(50)
-            synchronized(rawSegCache) { rawSegCache[real] }?.let { hit ->
+            synchronized(rawSegCache) { rawSegCache[cacheKey] }?.let { hit ->
                 segHealth.onHit(fromPrefetch = true)
                 writeBody(out, hit, "video/mp2t")
                 return
@@ -708,7 +935,7 @@ object LocalHlsProxy {
         var bytes: ByteArray? = null
         var lastErr: Throwable? = null
         try {
-            bytes = fetchBytes(real, reqUa)
+            bytes = fetchBytes(real, session.ctx, allowedHosts = session.allowedHosts)
         } catch (e: Throwable) {
             lastErr = e
         }
@@ -716,7 +943,7 @@ object LocalHlsProxy {
         // 慢慢失败（撞满超时）再重试一次只会把播放器的等待翻倍。
         if (bytes == null && System.currentTimeMillis() - t0 <= FAST_FAIL_MS) {
             try {
-                bytes = fetchBytes(real, reqUa)
+                bytes = fetchBytes(real, session.ctx, allowedHosts = session.allowedHosts)
             } catch (e: Throwable) {
                 lastErr = e
             }
@@ -733,8 +960,30 @@ object LocalHlsProxy {
             return
         }
         segHealth.onFetch(cost, ok = true)
-        synchronized(rawSegCache) { rawSegCache[real] = body }
+        synchronized(rawSegCache) { rawSegCache[cacheKey] = body }
         writeBody(out, body, "video/mp2t")
+    }
+
+    /** 内置源的密钥 / init 段（`/p/<secret>/file/{base64url}`）。 */
+    private fun serveBuiltinFile(path: String, out: OutputStream) {
+        val enc = path.removePrefix("/file/").substringBefore('?')
+        val real = b64dec(enc)
+        if (real.isNullOrBlank()) {
+            writeStatus(out, 400, "bad file url")
+            return
+        }
+        if (LocalProxySecurity.validateHttpUrl(real, LocalProxySecurity.CCTV_ALLOWED_HOSTS) == null) {
+            writeStatus(out, 403, "target not allowed")
+            return
+        }
+        val bytes = runCatching {
+            fetchBytes(real, BUILTIN_CONTEXT, timeoutMs = 6_000L, allowedHosts = LocalProxySecurity.CCTV_ALLOWED_HOSTS)
+        }.getOrNull()
+        if (bytes == null) {
+            writeStatus(out, 502, "file failed")
+            return
+        }
+        writeBody(out, bytes, "application/octet-stream")
     }
 
     /**
@@ -747,22 +996,27 @@ object LocalHlsProxy {
      * 所以这里**只透传**：不缓存、不预取、不记账进分片统计，Content-Type 用 octet-stream。
      */
     private fun serveRawFile(path: String, out: OutputStream) {
-        val enc = path.removePrefix("/rawfile/").substringBefore('?')
+        val rest = path.removePrefix("/rawfile/").substringBefore('?')
+        val sid = rest.substringBefore('/', "")
+        val enc = rest.substringAfter('/', "")
+        val session = sessionOf(sid)
+        if (session == null) {
+            writeStatus(out, 404, "unknown raw session")
+            return
+        }
         val real = b64dec(enc)
         if (real.isNullOrBlank()) {
             writeStatus(out, 400, "bad raw file")
             return
         }
+        if (LocalProxySecurity.validateHttpUrl(real, session.allowedHosts) == null) {
+            writeStatus(out, 403, "target not allowed")
+            return
+        }
         val t0 = System.currentTimeMillis()
-        // UA 顺序：央视频的 CDN 认 `qqlive`（内置源的分片就是用它取的），自建源认请求带来的 UA。
-        // 这里两类都会经过，所以先按内置源试；失败再按请求 UA 试一次。
-        // 这两类文件都很小（密钥 16B、init 段几十 KB），两次上限各 6s / 4s。
-        val bytes = runCatching { fetchBytes(real, UA_PROXY, timeoutMs = 6_000L) }.getOrNull()
-            ?: if (reqUa != UA_PROXY) {
-                runCatching { fetchBytes(real, reqUa, timeoutMs = 4_000L) }.getOrNull()
-            } else {
-                null
-            }
+        val bytes = runCatching {
+            fetchBytes(real, session.ctx, timeoutMs = 6_000L, allowedHosts = session.allowedHosts)
+        }.getOrNull()
         if (bytes == null) {
             Log.w(TAG, "附带文件拉取失败（${Redact.url(real)}）${System.currentTimeMillis() - t0}ms")
             writeStatus(out, 502, "raw file failed")
@@ -841,7 +1095,9 @@ object LocalHlsProxy {
         //   （真机日志「加载慢 6088ms / 2KB」「加载慢 16367ms / 2KB」就是这么来的）。
         //   直播 playlist 只是「有哪些分片」的清单，用上一份旧的顶一下完全能播。
         val fetchT0 = System.currentTimeMillis()
-        var text: String? = runCatching { fetchText(realUrl!!) }.getOrNull()
+        var text: String? = runCatching {
+            fetchText(realUrl!!, BUILTIN_CONTEXT, allowedHosts = LocalProxySecurity.CCTV_ALLOWED_HOSTS)
+        }.getOrNull()
         // 清单本身的往返耗时：判断「卡一下」是分片慢还是清单慢，只看分片统计是不够的。
         // 只量第一次取（后面失败重试那两次本身已经是异常路径，另有日志）。
         val fetchMs = System.currentTimeMillis() - fetchT0
@@ -858,7 +1114,9 @@ object LocalHlsProxy {
             }
         }
         if (text.isNullOrBlank()) {
-            text = runCatching { fetchText(realUrl!!) }.getOrNull()
+            text = runCatching {
+                fetchText(realUrl!!, BUILTIN_CONTEXT, allowedHosts = LocalProxySecurity.CCTV_ALLOWED_HOSTS)
+            }.getOrNull()
         }
         if (text.isNullOrBlank()) {
             // ★ 线路（playurl）失效时必须**同时**清掉 lineCache。
@@ -883,8 +1141,8 @@ object LocalHlsProxy {
         val rw = PlaylistRewrite.rewrite(
             text = playlistText,
             playlistUrl = playlistUrl,
-            segPrefix = "/seg/",
-            tagUriPrefix = "/rawfile/",
+            segPrefix = "$secretPrefix/seg/",
+            tagUriPrefix = "$secretPrefix/file/",
             encode = ::b64enc,
         )
         // ★ 供给侧测量之一：MEDIA-SEQUENCE 的推进速率（2026-11-25）。
@@ -944,13 +1202,17 @@ object LocalHlsProxy {
             writeStatus(out, 400, "bad segment")
             return
         }
+        if (LocalProxySecurity.validateHttpUrl(real, LocalProxySecurity.CCTV_ALLOWED_HOSTS) == null) {
+            writeStatus(out, 403, "target not allowed")
+            return
+        }
         synchronized(segCache) { segCache[real] }?.let { hit ->
             writeBody(out, hit, "video/mp2t")
             return
         }
         val t0 = System.currentTimeMillis()
         val bytes = try {
-            fetchBytesSmart(real)
+            fetchBytesSmart(real, BUILTIN_CONTEXT, allowedHosts = LocalProxySecurity.CCTV_ALLOWED_HOSTS)
         } catch (e: Throwable) {
             // 把真实原因暴露出来：这段原来用 runCatching 吞掉了异常，
             // 只留下一个 "segment failed"，根本不知道是 403、超时还是解码问题。
@@ -970,6 +1232,7 @@ object LocalHlsProxy {
                 playlist = cache[curChannelId]?.text,
                 served = real,
                 decode = ::b64dec,
+                segPrefix = "$secretPrefix/seg/",
             )
             if (msg.contains("403")) {
                 // 403 时清 playlist + 线路，强制重新 ticket + 取流。
@@ -1079,7 +1342,14 @@ object LocalHlsProxy {
             // 清单 1~2KB、分片 2~3MB：时间对半分，清单那边一般用不满。
             val half = (per / 2).coerceAtLeast(1L).toInt()
             val url = runCatching { segmentUrlAt(lines[i].url, idx, half, half) }.getOrNull() ?: continue
-            val bytes = runCatching { fetchBytesSmart(url, timeoutMs = (per - half).coerceAtLeast(1L)) }
+            val bytes = runCatching {
+                fetchBytesSmart(
+                    url,
+                    BUILTIN_CONTEXT,
+                    timeoutMs = (per - half).coerceAtLeast(1L),
+                    allowedHosts = LocalProxySecurity.CCTV_ALLOWED_HOSTS,
+                )
+            }
                 .getOrNull() ?: continue
             lineIndex = i
             needRotateLine = false
@@ -1103,7 +1373,13 @@ object LocalHlsProxy {
      * 等于把已经播过的内容塞给播放器）：直接返回 null，让调用方跳过这条备线。
      */
     private fun segmentUrlAt(playlistUrl: String, index: Int, timeoutMs: Int, readMs: Int): String? {
-        val text = fetchText(playlistUrl, UA_PROXY, timeoutMs = timeoutMs, readMs = readMs)
+        val text = fetchText(
+            playlistUrl,
+            BUILTIN_CONTEXT,
+            timeoutMs = timeoutMs,
+            readMs = readMs,
+            allowedHosts = LocalProxySecurity.CCTV_ALLOWED_HOSTS,
+        )
         val segs = PlaylistRewrite.mediaUrls(text, playlistUrl)
         val at = SegmentFallback.pickIndex(index, segs.size) ?: return null
         return segs[at]
@@ -1114,14 +1390,19 @@ object LocalHlsProxy {
     private fun open(
         url: String,
         timeoutMs: Int = 3000,
-        ua: String = UA_PROXY,
+        ctx: TargetContext = BUILTIN_CONTEXT,
         readMs: Int = timeoutMs,
+        allowedHosts: Set<String> = LocalProxySecurity.CCTV_ALLOWED_HOSTS,
     ): HttpURLConnection {
-        val c = URL(url).openConnection() as HttpURLConnection
+        val target = LocalProxySecurity.validateHttpUrl(url, allowedHosts)
+            ?: throw java.io.IOException("target not allowed")
+        val c = URL(target.original).openConnection() as HttpURLConnection
         c.connectTimeout = timeoutMs
         c.readTimeout = readMs
-        c.instanceFollowRedirects = true
-        c.setRequestProperty("User-Agent", ua)
+        // 重定向逐跳由 fetchText 解析并重新过白名单。
+        c.instanceFollowRedirects = false
+        c.setRequestProperty("User-Agent", ctx.userAgent.ifBlank { UA_PROXY })
+        ctx.referer?.takeIf { it.isNotBlank() }?.let { c.setRequestProperty("Referer", it) }
         // 回看的 CDN（tlivecloud-playback-cdn）会主动 `Connection reset`，
         // 加上这两条让它走最朴素的一问一答：不复用连接、不要压缩。
         c.setRequestProperty("Connection", "close")
@@ -1131,16 +1412,30 @@ object LocalHlsProxy {
 
     private fun fetchText(
         url: String,
-        ua: String = UA_PROXY,
+        ctx: TargetContext = BUILTIN_CONTEXT,
         timeoutMs: Int = 3000,
         readMs: Int = timeoutMs,
+        allowedHosts: Set<String> = LocalProxySecurity.CCTV_ALLOWED_HOSTS,
     ): String {
-        val c = open(url, timeoutMs, ua, readMs)
-        return try {
-            if (c.responseCode !in 200..299) throw java.io.IOException("HTTP ${c.responseCode}")
-            c.inputStream.readBytes().toString(Charsets.UTF_8)
-        } finally {
-            runCatching { c.disconnect() }
+        var current = url
+        var redirects = 0
+        while (true) {
+            val c = open(current, timeoutMs, ctx, readMs, allowedHosts)
+            try {
+                val code = c.responseCode
+                if (code in 300..399 && code != 304) {
+                    if (redirects >= MAX_RESPONSE_REDIRECTS) throw java.io.IOException("too many redirects")
+                    val next = LocalProxySecurity.resolveRedirect(current, c.getHeaderField("Location"))
+                        ?: throw java.io.IOException("bad redirect")
+                    current = next
+                    redirects++
+                    continue
+                }
+                if (code !in 200..299) throw java.io.IOException("HTTP $code")
+                return c.inputStream.readBytes().toString(Charsets.UTF_8)
+            } finally {
+                runCatching { c.disconnect() }
+            }
         }
     }
 
@@ -1151,55 +1446,88 @@ object LocalHlsProxy {
      *        换线路属于「这一片已经失败」之后的补救，必须能被总预算掐断，
      *        否则一次补救就能把 handle 线程占满 20 秒。
      */
-    private fun fetchBytesSmart(url: String, timeoutMs: Long = 0L): ByteArray {
+    private fun fetchBytesSmart(
+        url: String,
+        ctx: TargetContext = BUILTIN_CONTEXT,
+        timeoutMs: Long = 0L,
+        allowedHosts: Set<String> = LocalProxySecurity.CCTV_ALLOWED_HOSTS,
+    ): ByteArray {
         val isReplay = url.contains("playback-cdn", ignoreCase = true) ||
             url.contains("tlivecloud", ignoreCase = true)
-        if (!isReplay) return fetchBytes(url, timeoutMs = timeoutMs)
+        if (!isReplay) return fetchBytes(url, ctx, timeoutMs = timeoutMs, allowedHosts = allowedHosts)
         // 回看 CDN 对 TLS 栈敏感，实测结论：
         //   HttpURLConnection（Conscrypt）   → 连 m3u8 都 Connection reset
         //   Cronet（Chromium BoringSSL）     → m3u8 能过，分片 ERR_CONNECTION_RESET
         //   **OkHttp（自带 TLS + 强制 h1.1）→ m3u8 和分片都 200**
         // 所以回看统一走 OkHttp，Cronet 已移除（省下每 ABI 约 3MB）。
-        return okHttpFetch(url, timeoutMs)
+        return okHttpFetch(url, ctx, timeoutMs, allowedHosts)
     }
 
     /** 用 OkHttp 取字节。强制 HTTP/1.1（回看 CDN 在 h2 上会 RST）。 */
-    private fun okHttpFetch(url: String, timeoutMs: Long = 0L): ByteArray {
-        // 同样走共享 client（回看 CDN 对 TLS 栈敏感，必须 OkHttp）
-        val req = okhttp3.Request.Builder().url(url).header("User-Agent", UA_PROXY).build()
-        val call = httpClient.newCall(req)
-        if (timeoutMs > 0L) {
-            call.timeout().timeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-        }
-        call.execute().use { resp ->
-            if (!resp.isSuccessful) throw java.io.IOException("OkHttp HTTP " + resp.code)
-            return resp.body?.bytes() ?: throw java.io.IOException("OkHttp 空响应")
+    private fun okHttpFetch(
+        url: String,
+        ctx: TargetContext = BUILTIN_CONTEXT,
+        timeoutMs: Long = 0L,
+        allowedHosts: Set<String> = LocalProxySecurity.CCTV_ALLOWED_HOSTS,
+    ): ByteArray = okHttpExecute(url, ctx, timeoutMs, allowedHosts)
+
+    /**
+     * 统一 OkHttp 执行：每一跳都重新做 URL + host 白名单校验，最多 3 次重定向。
+     * httpClient 已关闭自动重定向，避免 302 跳到内网/未登记域名。
+     */
+    private fun okHttpExecute(
+        url: String,
+        ctx: TargetContext,
+        timeoutMs: Long,
+        allowedHosts: Set<String>,
+    ): ByteArray {
+        var current = url
+        var redirects = 0
+        while (true) {
+            val target = LocalProxySecurity.validateHttpUrl(current, allowedHosts)
+                ?: throw java.io.IOException("target not allowed")
+            val builder = okhttp3.Request.Builder()
+                .url(target.original)
+                .header("User-Agent", ctx.userAgent.ifBlank { UA_PROXY })
+            ctx.referer?.takeIf { it.isNotBlank() }?.let { builder.header("Referer", it) }
+            val call = httpClient.newCall(builder.build())
+            if (timeoutMs > 0L) {
+                call.timeout().timeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }
+            var next: String? = null
+            val resp = call.execute()
+            resp.use { r ->
+                if (r.isRedirect) {
+                    if (redirects >= MAX_RESPONSE_REDIRECTS) throw java.io.IOException("too many redirects")
+                    next = LocalProxySecurity.resolveRedirect(current, r.header("Location"))
+                        ?: throw java.io.IOException("bad redirect")
+                } else {
+                    if (!r.isSuccessful) throw java.io.IOException("OkHttp HTTP " + r.code)
+                    return r.body?.bytes() ?: throw java.io.IOException("OkHttp 空响应")
+                }
+            }
+            current = next ?: throw java.io.IOException("bad redirect")
+            redirects++
         }
     }
 
-    private fun fetchTextSmart(url: String): String {
-        return fetchBytesSmart(url).toString(Charsets.UTF_8)
+    private fun fetchTextSmart(
+        url: String,
+        ctx: TargetContext = BUILTIN_CONTEXT,
+        allowedHosts: Set<String> = LocalProxySecurity.CCTV_ALLOWED_HOSTS,
+    ): String {
+        return fetchBytesSmart(url, ctx, allowedHosts = allowedHosts).toString(Charsets.UTF_8)
     }
 
-    private fun fetchBytes(url: String, ua: String = UA_PROXY, timeoutMs: Long = 0L): ByteArray {
+    private fun fetchBytes(
+        url: String,
+        ctx: TargetContext = BUILTIN_CONTEXT,
+        timeoutMs: Long = 0L,
+        allowedHosts: Set<String> = LocalProxySecurity.CCTV_ALLOWED_HOSTS,
+    ): ByteArray {
         // 走共享 OkHttpClient，复用 TCP/TLS 连接。
-        //
-        // ★ ua 必须**按调用方传入**，不能读全局 reqUa：
-        //   全局字段是 /raw/ 请求时写的，会污染内置源和回看 —— 上一版就是这么回归的
-        //   （自建源的 UA 被带到央视频请求上，两个源都起不来）。
-        val req = okhttp3.Request.Builder()
-            .url(url)
-            .header("User-Agent", ua.ifBlank { UA_PROXY })
-            .build()
-        val call = httpClient.newCall(req)
-        // 换线补救路径要用到这次调用的硬上限（见 fetchBytesSmart 的注释）。
-        if (timeoutMs > 0L) {
-            call.timeout().timeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-        }
-        call.execute().use { resp ->
-            if (!resp.isSuccessful) throw java.io.IOException("HTTP " + resp.code)
-            return resp.body?.bytes() ?: throw java.io.IOException("空响应")
-        }
+        // UA/Referer 必须按调用方传入的不可变上下文，不读任何全局字段。
+        return okHttpExecute(url, ctx, timeoutMs, allowedHosts)
     }
 
     @Suppress("unused")
@@ -1217,7 +1545,8 @@ object LocalHlsProxy {
         val header = "HTTP/1.1 200 OK\r\n" +
             "Content-Type: $contentType\r\n" +
             "Content-Length: ${body.size}\r\n" +
-            "Access-Control-Allow-Origin: *\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Cross-Origin-Resource-Policy: same-origin\r\n" +
             "Connection: close\r\n\r\n"
         out.write(header.toByteArray(Charsets.US_ASCII))
         out.write(body)

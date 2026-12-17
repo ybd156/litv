@@ -162,6 +162,33 @@ func (s *Store) RecordingsByStatus(ctx context.Context, status string, limit int
 	return out, rows.Err()
 }
 
+// DueRecordings 给调度器用：只取到点的 scheduled 任务（start_at <= now），
+// 按开始时间升序。相比 RecordingsByStatus 全量拉 scheduled，避免未来很久
+// 以后的预约占满 limit=50 导致真正到点的任务被饿死，也少扫无关行。
+func (s *Store) DueRecordings(ctx context.Context, now int64, limit int) ([]Recording, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id,channel_id,name,start_at,end_at,status,path,size,created_at
+		FROM recordings WHERE status = 'scheduled' AND start_at <= ?
+		ORDER BY start_at ASC LIMIT ?`, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Recording{}
+	for rows.Next() {
+		var v Recording
+		if err := rows.Scan(&v.ID, &v.ChannelID, &v.Name, &v.StartAt, &v.EndAt,
+			&v.Status, &v.Path, &v.Size, &v.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
 // RecordingStats 概览用的录制统计。
 func (s *Store) RecordingStats(ctx context.Context) (total int, totalBytes int64, err error) {
 	err = s.db.QueryRowContext(ctx, `

@@ -14,6 +14,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * LITV 终端 API 客户端。
@@ -105,11 +106,7 @@ class Api(private val prefs: Prefs) {
                         main.post { onErr("登录已失效，请重新绑定设备") }
                         return
                     }
-                    val text = try {
-                        it.body?.string().orEmpty()
-                    } catch (e: Exception) {
-                        ""
-                    }
+                    val text = readBounded(it, MAX_API_JSON_BYTES).orEmpty()
                     if (text.isBlank()) {
                         // 403 且体为空：没有任何信封，说明是网关/边缘层直接拒绝凭据，
                         // 与 401 走同一条恢复路径（文案分开，便于日志区分）。
@@ -180,11 +177,7 @@ class Api(private val prefs: Prefs) {
                         main.post { onErr("登录已失效，请重新绑定设备") }
                         return
                     }
-                    val text = try {
-                        it.body?.string().orEmpty()
-                    } catch (e: Exception) {
-                        ""
-                    }
+                    val text = readBounded(it, MAX_API_JSON_BYTES).orEmpty()
                     try {
                         val root = JsonParser.parseString(text).asJsonObject
                         val code = root.get("code")?.asInt ?: -1
@@ -217,7 +210,8 @@ class Api(private val prefs: Prefs) {
 
             override fun onResponse(c: Call, resp: Response) {
                 resp.use {
-                    val ok = it.isSuccessful && (it.body?.string()?.contains("\"code\":0") == true)
+                    val ok = it.isSuccessful &&
+                        (readBounded(it, 256L * 1024)?.contains("\"code\":0") == true)
                     main.post { onResult(ok, if (ok) "" else "HTTP ${it.code}") }
                 }
             }
@@ -290,7 +284,11 @@ class Api(private val prefs: Prefs) {
 
             override fun onResponse(c: okhttp3.Call, r: okhttp3.Response) {
                 r.use { resp ->
-                    val text = resp.body?.string().orEmpty()
+                    val text = readBounded(resp, 512 * 1024)
+                    if (text == null) {
+                        main.post { onErr(if (resp.isSuccessful) "响应过大" else ("HTTP " + resp.code)) }
+                        return
+                    }
                     val obj = runCatching { org.json.JSONObject(text) }.getOrNull()
                     if (!resp.isSuccessful || obj == null || obj.optInt("code", -1) != 0) {
                         main.post { onErr(obj?.optString("msg") ?: ("HTTP " + resp.code)) }
@@ -307,14 +305,35 @@ class Api(private val prefs: Prefs) {
      * 拉取任意文本（源 m3u）。**同步阻塞**，调用方必须保证不在主线程。
      * 源站常按 UA / Referer 校验，所以这两个头要透传。
      */
-    fun fetchText(url: String, ua: String, referer: String): String? = runCatching {
-        val b = okhttp3.Request.Builder().url(url).get()
-        if (ua.isNotBlank()) b.header("User-Agent", ua)
-        if (referer.isNotBlank()) b.header("Referer", referer)
-        client.newCall(b.build()).execute().use { r ->
-            if (!r.isSuccessful) null else r.body?.string()
+    fun fetchText(url: String, ua: String, referer: String): String? {
+        val lower = url.trim().lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null
+        return runCatching {
+            val b = okhttp3.Request.Builder().url(url).get()
+            if (ua.isNotBlank()) b.header("User-Agent", ua)
+            if (referer.isNotBlank()) b.header("Referer", referer)
+            client.newCall(b.build()).execute().use { r ->
+                if (!r.isSuccessful) null else readBounded(r, 16L * 1024 * 1024)
+            }
+        }.getOrNull()
+    }
+
+    /** 有上限地读取响应文本，避免异常服务端用超大响应拖垮内存。 */
+    private fun readBounded(resp: Response, maxBytes: Long): String? {
+        val body = resp.body ?: return null
+        if (body.contentLength() > maxBytes) return null
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        body.byteStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (out.size().toLong() + n > maxBytes) return null
+                out.write(buf, 0, n)
+            }
         }
-    }.getOrNull()
+        return out.toString("UTF-8")
+    }
 
     fun absolute(url: String): String = UrlJoin.absolute(prefs.serverBase, url)
 
@@ -325,19 +344,41 @@ class Api(private val prefs: Prefs) {
      * 焦点在列表上移动时就把地址取回来，按 OK 时只剩 prepare，快一截。
      * 服务端签名有效期 12 小时，这里只缓存 5 分钟，够用且不会用到过期地址。
      */
-    private val playCache = HashMap<Long, Pair<PlayInfo, Long>>()
+    private data class PlayCacheKey(val channelId: Long, val direct: Boolean)
+    private data class PlayCacheEntry(val info: PlayInfo, val atMs: Long, val seq: Long)
+
+    private val playCache = ConcurrentHashMap<PlayCacheKey, PlayCacheEntry>()
+    private val playSeq = java.util.concurrent.atomic.AtomicLong()
+
+    private fun cacheHit(key: PlayCacheKey): PlayInfo? {
+        val hit = playCache[key] ?: return null
+        if (System.currentTimeMillis() - hit.atMs >= 5 * 60_000L) {
+            playCache.remove(key, hit)
+            return null
+        }
+        return hit.info
+    }
+
+    private fun cachePut(key: PlayCacheKey, info: PlayInfo, seq: Long) {
+        val now = System.currentTimeMillis()
+        playCache.compute(key) { _, old ->
+            // 只允许较新的请求覆盖旧结果，避免慢响应把刚切台用的新地址顶掉。
+            if (old == null || seq >= old.seq) PlayCacheEntry(info, now, seq) else old
+        }
+    }
 
     /** 预取播放地址（失败静默，按 OK 时还会再取一次） */
     fun prefetchPlay(channelId: Long, direct: Boolean) {
-        val hit = playCache[channelId]
-        if (hit != null && System.currentTimeMillis() - hit.second < 5 * 60_000) return
+        val key = PlayCacheKey(channelId, direct)
+        if (cacheHit(key) != null) return
+        val seq = playSeq.incrementAndGet()
         val params = buildList {
             if (direct) add("direct=1")
         }
         val q = if (params.isEmpty()) "" else "?" + params.joinToString("&")
         call("/api/v1/tv/play/$channelId$q", clazz = PlayInfo::class.java,
             onOk = { info ->
-                if (info != null) playCache[channelId] = info to System.currentTimeMillis()
+                if (info != null) cachePut(key, info, seq)
             },
             onErr = { /* 预取失败不影响正常流程 */ })
     }
@@ -355,14 +396,16 @@ class Api(private val prefs: Prefs) {
         onOk: (PlayInfo) -> Unit,
         onErr: (String) -> Unit,
     ) {
-        // 有预取的地址就直接用，省一次网络往返
+        val cacheKey = PlayCacheKey(channelId, direct)
+        // 有预取的地址就直接用，省一次网络往返（线路 / 代理模式都必须匹配）
         if (streamId == 0L) {
-            val hit = playCache[channelId]
-            if (hit != null && System.currentTimeMillis() - hit.second < 5 * 60_000) {
-                onOk(hit.first)
+            val hit = cacheHit(cacheKey)
+            if (hit != null) {
+                onOk(hit)
                 return
             }
         }
+        val seq = playSeq.incrementAndGet()
         val params = buildList {
             if (streamId > 0) add("stream_id=$streamId")
             if (direct) add("direct=1")
@@ -372,7 +415,7 @@ class Api(private val prefs: Prefs) {
             onOk = { info ->
                 if (info != null) {
                     // 顺手写缓存：下次切回这个台不用再请求
-                    if (streamId == 0L) playCache[channelId] = info to System.currentTimeMillis()
+                    if (streamId == 0L) cachePut(cacheKey, info, seq)
                     onOk(info)
                 } else onErr("空数据")
             }, onErr = onErr)
@@ -387,8 +430,7 @@ class Api(private val prefs: Prefs) {
      */
     fun prefetchPlay(channelId: Long) {
         if (channelId <= 0) return
-        val hit = playCache[channelId]
-        if (hit != null && System.currentTimeMillis() - hit.second < 5 * 60_000) return
+        if (cacheHit(PlayCacheKey(channelId, false)) != null) return
         play(channelId, onOk = { }, onErr = { })
     }
 
@@ -557,5 +599,6 @@ class Api(private val prefs: Prefs) {
 
     private companion object {
         val JSON = "application/json; charset=utf-8".toMediaType()
+        const val MAX_API_JSON_BYTES = 4L * 1024 * 1024
     }
 }

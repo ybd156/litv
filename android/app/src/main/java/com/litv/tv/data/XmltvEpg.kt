@@ -1,15 +1,18 @@
 package com.litv.tv.data
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.text.SimpleDateFormat
-import java.util.Locale
+import java.util.Calendar
+import java.util.GregorianCalendar
 import java.util.TimeZone
+import java.util.concurrent.Executors
 
 /**
  * 客户端自己下载并解析 xmltv 节目单。
@@ -59,14 +62,23 @@ class XmltvEpg(private val context: Context) {
      * 客户端解析要走同一条路，否则节目单永远匹配不上。
      */
     private val nameToId = HashMap<String, String>()
-    private var loaded = false
-    private var loading = false
-    private var loadedAtMs = 0L
-    private var loadedFrom = ""
+    @Volatile private var loaded = false
+    @Volatile private var loading = false
+    @Volatile private var loadedAtMs = 0L
+    @Volatile private var loadedFrom = ""
+
+    /** 同一时刻只允许一个加载任务；并发调用者排队等同一结果。 */
+    private val pendingReady = ArrayList<(Boolean) -> Unit>()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     /** 已解析到多少条节目（调试/统计用） */
-    var programCount = 0
+    @Volatile var programCount = 0
         private set
+
+    private fun dispatchMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) action()
+        else mainHandler.post { runCatching { action() } }
+    }
 
 
     fun isReady(): Boolean = loaded
@@ -128,9 +140,12 @@ class XmltvEpg(private val context: Context) {
     }
 
     fun programsFor(epgId: String): List<Program>? {
-        if (!loaded) return null
-        if (epgId.isBlank()) return emptyList()
-        return byChannel[epgId] ?: emptyList()
+        synchronized(this) {
+            if (!loaded) return null
+            if (epgId.isBlank()) return emptyList()
+            // 返回快照引用即可：列表在发布后不再修改。
+            return byChannel[epgId] ?: emptyList()
+        }
     }
 
     /**
@@ -155,23 +170,24 @@ class XmltvEpg(private val context: Context) {
             // 静默返回过一次，结果节目列整列空白却查不到原因（用户报「节目单没了」时
             // logcat 里一条 XmltvEpg 相关的行都没有）。前置条件不满足必须留下痕迹。
             Log.w(TAG, "节目单地址为空，跳过加载（服务端没下发 epg_url）")
-            onReady(false)
+            dispatchMain { onReady(false) }
             return
         }
         synchronized(this) {
             // 同一个地址、缓存未过期：直接复用
             if (loaded && loadedFrom == url && !expired()) {
-                onReady(true)
+                dispatchMain { onReady(true) }
                 return
             }
             if (loading) {
-                onReady(loaded)
+                pendingReady.add(onReady)
                 return
             }
             loading = true
+            pendingReady.add(onReady)
         }
 
-        Thread({
+        EPG_EXECUTOR.execute {
             val ok = try {
                 val file = cacheFile()
                 if (!file.exists() || file.length() < 1024 || expired()) {
@@ -186,8 +202,10 @@ class XmltvEpg(private val context: Context) {
                     parse(file)
                     saveBinary(binFile())
                 }
-                loadedFrom = url
-                loadedAtMs = System.currentTimeMillis()
+                synchronized(this) {
+                    loadedFrom = url
+                    loadedAtMs = System.currentTimeMillis()
+                }
                 true
             } catch (t: Throwable) {
                 Log.w(TAG, "节目单解析失败：${t.javaClass.simpleName}")
@@ -197,12 +215,17 @@ class XmltvEpg(private val context: Context) {
             // 于是 ready 永远 false、programsFor() 永远返回 null ——
             // "用本地节目单"这条路根本没生效过（列表里的节目名一直是服务端的 now，
             // 服务端一空，整列节目名和进度条就一起消失）。
+            val callbacks: List<(Boolean) -> Unit>
             synchronized(this) {
                 loading = false
                 loaded = ok
+                callbacks = ArrayList(pendingReady)
+                pendingReady.clear()
             }
-            onReady(ok)
-        }, "litv-xmltv").start()
+            dispatchMain {
+                for (cb in callbacks) runCatching { cb(ok) }
+            }
+        }
     }
 
     /**
@@ -239,13 +262,19 @@ class XmltvEpg(private val context: Context) {
 
     private fun saveBinary(target: File) {
         val tmp = File(target.absolutePath + ".tmp")
+        val channelsSnapshot: Map<String, List<Program>>
+        val namesSnapshot: Map<String, String>
+        synchronized(this) {
+            channelsSnapshot = byChannel.mapValues { it.value.toList() }
+            namesSnapshot = HashMap(nameToId)
+        }
         try {
             java.io.DataOutputStream(
                 java.io.BufferedOutputStream(tmp.outputStream(), 64 * 1024)
             ).use { out ->
                 out.writeInt(MAGIC)
-                out.writeInt(byChannel.size)
-                for ((id, list) in byChannel) {
+                out.writeInt(channelsSnapshot.size)
+                for ((id, list) in channelsSnapshot) {
                     out.writeUTF(id)
                     out.writeInt(list.size)
                     for (p in list) {
@@ -257,8 +286,8 @@ class XmltvEpg(private val context: Context) {
                     }
                 }
                 // 名称→id 映射（给没有 tvg-id 的频道兜底）
-                out.writeInt(nameToId.size)
-                for ((n, id) in nameToId) {
+                out.writeInt(namesSnapshot.size)
+                for ((n, id) in namesSnapshot) {
                     out.writeUTF(n)
                     out.writeUTF(id)
                 }
@@ -277,42 +306,56 @@ class XmltvEpg(private val context: Context) {
     /** 读二进制缓存。成功返回 true；任何异常都返回 false，让调用方回退到解析 XML。 */
     private fun loadBinary(src: File): Boolean {
         return try {
+            if (src.length() > MAX_BIN_BYTES) return false
             java.io.DataInputStream(
                 java.io.BufferedInputStream(src.inputStream(), 64 * 1024)
             ).use { input ->
                 if (input.readInt() != MAGIC) return false
                 val channels = input.readInt()
-                if (channels <= 0 || channels > 100_000) return false
+                if (channels <= 0 || channels > MAX_CHANNELS) return false
                 val map = HashMap<String, MutableList<Program>>(channels * 2)
                 var count = 0
                 repeat(channels) {
                     val id = input.readUTF()
                     val n = input.readInt()
+                    if (id.length > 256) return false
+                    if (n < 0 || n > MAX_PROGRAMS || count + n > MAX_PROGRAMS) return false
                     val list = ArrayList<Program>(n)
                     repeat(n) {
+                        val title = input.readUTF()
+                        val desc = input.readUTF()
+                        val category = input.readUTF()
                         list.add(
                             Program(
                                 start = input.readLong(),
                                 end = input.readLong(),
-                                title = input.readUTF(),
-                                description = input.readUTF(),
-                                category = input.readUTF(),
+                                title = title.take(MAX_TITLE_CHARS),
+                                description = desc.take(MAX_DESC_CHARS),
+                                category = category.take(MAX_TITLE_CHARS),
                             )
                         )
                     }
+                    list.sortBy { it.start }
                     map[id] = list
                     count += n
                 }
                 val nameCount = runCatching { input.readInt() }.getOrDefault(0)
-                nameToId.clear()
-                repeat(if (nameCount in 0..200_000) nameCount else 0) {
-                    nameToId[input.readUTF()] = input.readUTF()
+                if (nameCount < 0 || nameCount > MAX_NAMES) return false
+                val names = HashMap<String, String>(nameCount * 2)
+                repeat(nameCount) {
+                    val k = input.readUTF()
+                    val v = input.readUTF()
+                    if (k.length <= 256 && v.length <= 256) names[k] = v
                 }
-                byChannel.clear()
-                byChannel.putAll(map)
-                programCount = count
-                loaded = byChannel.isNotEmpty()
-                Log.i(TAG, "节目单读自缓存：${byChannel.size} 个频道 / $count 条")
+                synchronized(this) {
+                    byChannel.clear()
+                    byChannel.putAll(map)
+                    nameToId.clear()
+                    nameToId.putAll(names)
+                    programCount = count
+                    loaded = byChannel.isNotEmpty()
+                }
+                Log.i(TAG, "节目单读自缓存：${map.size} 个频道 / $count 条")
                 true
             }
         } catch (t: Throwable) {
@@ -325,19 +368,71 @@ class XmltvEpg(private val context: Context) {
 
     private fun download(url: String, target: File) {
         val tmp = File(target.absolutePath + ".tmp")
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 60_000
-            instanceFollowRedirects = true
-        }
+        var current = url
+        var redirects = 0
         try {
-            conn.inputStream.use { input ->
-                tmp.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
+            while (true) {
+                // XMLTV 地址可以指向用户自己的局域网服务：允许 http/https，但拒绝 file://、userinfo 等。
+                val parsed = LocalProxySecurity.parseHttpUrl(current)
+                    ?: throw java.io.IOException("bad epg url")
+                val conn = (URL(parsed.original).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 60_000
+                    instanceFollowRedirects = false
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
+                var next: String? = null
+                try {
+                    val code = conn.responseCode
+                    if (code in 300..399 && code != 304) {
+                        if (redirects >= LocalProxySecurity.MAX_REDIRECTS) {
+                            throw java.io.IOException("too many redirects")
+                        }
+                        next = LocalProxySecurity.resolveRedirect(current, conn.getHeaderField("Location"))
+                            ?: throw java.io.IOException("bad redirect")
+                    } else {
+                        if (code != 200) throw java.io.IOException("HTTP $code")
+                        if (conn.contentLengthLong > MAX_XML_BYTES) throw java.io.IOException("epg too large")
+                        var total = 0L
+                        conn.inputStream.use { input ->
+                            tmp.outputStream().use { out ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    total += n
+                                    if (total > MAX_XML_BYTES) throw java.io.IOException("epg too large")
+                                    out.write(buf, 0, n)
+                                }
+                                out.fd.sync()
+                            }
+                        }
+                        replaceAtomically(tmp, target)
+                        return
+                    }
+                } finally {
+                    runCatching { conn.disconnect() }
+                }
+                current = next ?: throw java.io.IOException("bad redirect")
+                redirects++
             }
         } finally {
-            conn.disconnect()
+            // 失败/中断时不能留下半截临时文件。
+            if (tmp.exists()) tmp.delete()
         }
-        // 下完再原子改名：半截文件被当成缓存会导致解析出半份节目单
+    }
+
+    private fun replaceAtomically(tmp: File, target: File) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            runCatching {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                )
+            }.onSuccess { return }
+        }
         if (!tmp.renameTo(target)) {
             tmp.copyTo(target, overwrite = true)
             tmp.delete()
@@ -346,6 +441,7 @@ class XmltvEpg(private val context: Context) {
 
     private fun parse(file: File) {
         val map = HashMap<String, MutableList<Program>>()
+        val names = HashMap<String, String>()
         var count = 0
         // xmltv 常见是 .gz：按文件头判断，不靠扩展名（重定向后名字可能丢）
         val raw = java.io.BufferedInputStream(file.inputStream(), 64 * 1024)
@@ -354,14 +450,15 @@ class XmltvEpg(private val context: Context) {
         raw.reset()
         val input: java.io.InputStream =
             if (b0 == 0x1f && b1 == 0x8b) java.util.zip.GZIPInputStream(raw, 64 * 1024) else raw
+        input.use { stream ->
         val parser = XmlPullParserFactory.newInstance().newPullParser().apply {
-            setInput(input, "UTF-8")
+            setInput(stream, "UTF-8")
         }
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
             // <channel id="x"><display-name>名称</display-name></channel>
             if (event == XmlPullParser.START_TAG && parser.name == "channel") {
-                val cid = parser.getAttributeValue(null, "id") ?: ""
+                val cid = (parser.getAttributeValue(null, "id") ?: "").take(256)
                 var dn = ""
                 val depth = parser.depth
                 while (true) {
@@ -373,15 +470,15 @@ class XmltvEpg(private val context: Context) {
                     }
                 }
                 if (cid.isNotEmpty()) {
-                    if (dn.isNotEmpty()) nameToId[normalizeName(dn)] = cid
-                    nameToId[normalizeName(cid)] = cid
+                    if (dn.isNotEmpty() && names.size < MAX_NAMES) names[normalizeName(dn)] = cid
+                    if (names.size < MAX_NAMES) names[normalizeName(cid)] = cid
                 }
                 event = parser.next()
                 continue
             }
 
             if (event == XmlPullParser.START_TAG && parser.name == "programme") {
-                val ch = parser.getAttributeValue(null, "channel") ?: ""
+                val ch = (parser.getAttributeValue(null, "channel") ?: "").take(256)
                 val start = parseTime(parser.getAttributeValue(null, "start"))
                 val stop = parseTime(parser.getAttributeValue(null, "stop"))
 
@@ -404,11 +501,22 @@ class XmltvEpg(private val context: Context) {
                     }
                 }
 
-                if (ch.isNotBlank() && start > 0) {
+                if (ch.isNotBlank() && start > 0 && count < MAX_PROGRAMS) {
                     // 没有 stop 的用 +30 分钟兜底，否则进度条会除以零
                     val end = if (stop > start) stop else start + 1800
-                    map.getOrPut(ch) { mutableListOf() }.add(Program(start, end, title, desc, cat))
-                    count++
+                    val existing = map[ch]
+                    if (existing != null || map.size < MAX_CHANNELS) {
+                        map.getOrPut(ch) { mutableListOf() }.add(
+                            Program(
+                                start = start,
+                                end = end,
+                                title = title.trim().take(MAX_TITLE_CHARS),
+                                description = desc.trim().take(MAX_DESC_CHARS),
+                                category = cat.trim().take(MAX_TITLE_CHARS),
+                            )
+                        )
+                        count++
+                    }
                 }
                 event = parser.eventType
                 continue
@@ -416,14 +524,17 @@ class XmltvEpg(private val context: Context) {
             event = parser.next()
         }
 
-        byChannel.clear()
-        for ((k, v) in map) {
-            v.sortBy { it.start }
-            byChannel[k] = v
+        for ((_, v) in map) v.sortBy { it.start }
+        synchronized(this) {
+            // 在候选结果读完后一次性替换（避免占用全局锁做 IO）。
+            byChannel.replaceWith(map)
+            nameToId.clear()
+            nameToId.putAll(names)
+            programCount = count
+            loaded = byChannel.isNotEmpty()
         }
-        programCount = count
-        loaded = byChannel.isNotEmpty()
-        Log.i(TAG, "节目单就绪：${byChannel.size} 个频道 / $count 条")
+        Log.i(TAG, "节目单就绪：${map.size} 个频道 / $count 条")
+        }
     }
 
     /**
@@ -433,19 +544,55 @@ class XmltvEpg(private val context: Context) {
     private fun parseTime(raw: String?): Long {
         if (raw.isNullOrBlank()) return 0
         val s = raw.trim()
-        if (s.length < 14) return 0
+        val m = TIME_RE.matchEntire(s) ?: return 0
         return try {
-            val fmt = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+            val year = m.groupValues[1].toInt()
+            val month = m.groupValues[2].toInt()
+            val day = m.groupValues[3].toInt()
+            val hour = m.groupValues[4].toInt()
+            val minute = m.groupValues[5].toInt()
+            val second = m.groupValues[6].toInt()
+            val cal = GregorianCalendar(TimeZone.getTimeZone("UTC")).apply {
+                isLenient = false
+                clear()
+                set(year, month - 1, day, hour, minute, second)
             }
-            (fmt.parse(s.substring(0, 14))?.time ?: 0L) / 1000
+            val sign = m.groupValues[7]
+            // 缺省时区按东八区（中文 XMLTV 惯例）；带 ±HHMM 的严格按其偏移换算成 UTC。
+            val offsetSeconds = if (sign.isEmpty()) {
+                8 * 3600
+            } else {
+                val oh = m.groupValues[8].toInt()
+                val om = m.groupValues[9].toInt()
+                if (oh > 14 || om > 59) return 0
+                val v = oh * 3600 + om * 60
+                if (sign == "-") -v else v
+            }
+            cal.timeInMillis / 1000 - offsetSeconds
         } catch (t: Throwable) {
             0
         }
     }
 
+    private fun <K, V> HashMap<K, V>.replaceWith(src: Map<K, V>) {
+        clear()
+        putAll(src)
+    }
+
     private companion object {
         const val TAG = "LITV"
+        val TIME_RE = Regex("""^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\s*([+-])(\d{2})(\d{2}))?""")
+        const val MAX_XML_BYTES = 128L * 1024 * 1024
+        const val MAX_BIN_BYTES = 160L * 1024 * 1024
+        const val MAX_CHANNELS = 10_000
+        const val MAX_PROGRAMS = 300_000
+        const val MAX_NAMES = 100_000
+        const val MAX_TITLE_CHARS = 200
+        const val MAX_DESC_CHARS = 2_000
+        val EPG_EXECUTOR: java.util.concurrent.ExecutorService =
+            Executors.newSingleThreadExecutor { r ->
+                Thread(r, "litv-xmltv").apply { isDaemon = true }
+            }
         /** 缓存有效期：节目单一天一变，24 小时足够 */
         const val REFRESH_MS = 24 * 60 * 60 * 1000L
         /** 二进制缓存文件头。改格式就换这个值，旧缓存自动作废。 */

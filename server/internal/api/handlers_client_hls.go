@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/litv/litv/server/internal/headerfilter"
 	"github.com/litv/litv/server/internal/store"
 )
 
@@ -45,38 +46,9 @@ func appendQueryToSegments(data []byte, query string) []byte {
 //     我们自己的设备 Bearer token 和管理员身份头**绝对不能**泄露给源站
 //     —— 源站是第三方，给它就等于把凭据送出去。
 func sanitizedHeaders(raw map[string]string) map[string]string {
-	if len(raw) == 0 {
-		return nil
-	}
-	blocked := map[string]bool{
-		"connection":        true,
-		"host":              true,
-		"content-length":    true,
-		"transfer-encoding": true,
-		"upgrade":           true,
-		"proxy-connection":  true,
-		"te":                true,
-		"trailer":           true,
-		"authorization":     true,
-		"cookie":            true,
-		"set-cookie":        true,
-	}
-	out := make(map[string]string, len(raw))
-	for k, v := range raw {
-		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == "" || blocked[lk] || strings.HasPrefix(lk, "x-trim-") || strings.HasPrefix(lk, "x-litv-") {
-			continue
-		}
-		// 值里不允许换行：防止把用户可控内容注入成额外的头（CRLF 注入）。
-		if strings.ContainsAny(v, "\r\n\x00") {
-			continue
-		}
-		out[k] = strings.TrimSpace(v)
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	// 与 stream 出站读流等路径共用同一份清洗规则（internal/headerfilter），
+	// 避免只修了一条路径、其它路径继续把身份头/逐跳头带给第三方源站。
+	return headerfilter.Sanitize(raw)
 }
 
 // streamHeaders 返回某条线路该带的请求头（已清洗）。
@@ -187,13 +159,32 @@ func (a *API) segmentURL(abs string, channelID int64, dk string) string {
 // depth 会写进代理地址，下一次请求据此继续计数；超过 maxDepth 就不再
 // 转发为代理地址，避免无限递归把 NAS 卡死。
 func (a *API) segmentURLDepth(abs string, channelID int64, dk string, depth, maxDepth int) string {
+	return a.segmentURLForStream(abs, channelID, dk, 0, depth, maxDepth)
+}
+
+// maxManifestDepth 是子清单嵌套的最大层级（顶层清单为 0 层）。
+const maxManifestDepth = 4
+
+// segmentURLForStream 在分片地址里绑定线路 id（sid）。
+//
+// 清单缓存 2 秒后过期，分片签名却有效 12 小时。把 sid 写进查询参数并
+// 纳入 HMAC，分片请求无论多久之后到达都能取回同一条线路的请求头。
+func (a *API) segmentURLForStream(abs string, channelID int64, dk string, streamID int64, depth, maxDepth int) string {
+	if maxDepth > 0 && depth > maxDepth {
+		// 超过递归上限：不再生成代理地址，避免无限套娃继续占用 NAS。
+		return abs
+	}
 	exp := time.Now().Add(12 * time.Hour).Unix()
 	sig := a.signer.SignSegment(channelID, abs, exp, dk)
 	q := url.Values{}
 	q.Set("u", abs)
-	q.Set("sig", sig)
 	q.Set("exp", strconv.FormatInt(exp, 10))
 	q.Set("dk", dk)
+	if streamID > 0 {
+		q.Set("sid", strconv.FormatInt(streamID, 10))
+		sig = a.signer.SignSegmentStream(channelID, streamID, abs, exp, dk)
+	}
+	q.Set("sig", sig)
 	if depth > 0 {
 		// 把深度带进代理地址，下次请求从这儿继续往上数。
 		q.Set("depth", strconv.Itoa(depth))
@@ -203,7 +194,7 @@ func (a *API) segmentURLDepth(abs string, channelID int64, dk string, depth, max
 
 // rewriteURIAttr 处理 `#EXT-X-KEY:METHOD=AES-128,URI="xxx"` 这类带 URI 属性的标签。
 func rewriteURIAttr(line string, base *url.URL, a *API, channelID int64, dk string) string {
-	return rewriteURIAttrDepth(line, base, a, channelID, dk, 0)
+	return rewriteURIAttrForStream(line, base, a, channelID, dk, 0, 0)
 }
 
 // rewriteURIAttrDepth 是 rewriteURIAttr 的带深度版本。
@@ -213,6 +204,11 @@ func rewriteURIAttr(line string, base *url.URL, a *API, channelID int64, dk stri
 // 这些引用会相对 NAS 的 /seg 路径解析，取不到真实文件——
 // 表现为"能起播但一直黑屏/解密失败"。
 func rewriteURIAttrDepth(line string, base *url.URL, a *API, channelID int64, dk string, depth int) string {
+	return rewriteURIAttrForStream(line, base, a, channelID, dk, 0, depth)
+}
+
+// rewriteURIAttrForStream 在改写属性 URI 时一并绑定线路 id 与深度上限。
+func rewriteURIAttrForStream(line string, base *url.URL, a *API, channelID int64, dk string, streamID int64, depth int) string {
 	const marker = `URI="`
 	idx := strings.Index(line, marker)
 	if idx < 0 {
@@ -228,7 +224,7 @@ func rewriteURIAttrDepth(line string, base *url.URL, a *API, channelID int64, dk
 	if err != nil {
 		return line
 	}
-	return line[:start] + a.segmentURLDepth(u.String(), channelID, dk, depth+1, 4) + line[start+end:]
+	return line[:start] + a.segmentURLForStream(u.String(), channelID, dk, streamID, depth+1, maxManifestDepth) + line[start+end:]
 }
 
 func boolPtr(b bool) *bool { return &b }

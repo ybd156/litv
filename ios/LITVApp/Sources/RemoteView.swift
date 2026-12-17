@@ -14,7 +14,7 @@ struct RemoteView: View {
     @State private var errorText: String?
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             Group {
                 if let t = selected {
                     pad(for: t)
@@ -25,33 +25,43 @@ struct RemoteView: View {
             .navigationTitle(selected == nil ? "遥控器" : (selected?.name ?? "遥控器"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                // 部署目标已上调到 iOS 16（2026-11-18），toolbar 里写 `if` 不会再
-                // 撞 buildIf 的报错。这里仍保留"按钮常驻 + disabled/opacity"的写法：
-                // 布局稳定、不会因为条件分支导致 toolbar 项位置跳动。
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("设备") { selected = nil }
                         .disabled(selected == nil)
                         .opacity(selected == nil ? 0 : 1)
+                        .accessibilityHidden(selected == nil)
                 }
             }
         }
-        .navigationViewStyle(.stack)
         .onAppear { Task { await load() } }
     }
 
     private var deviceList: some View {
         List {
             if let e = errorText {
-                Text(e)
-                    .foregroundColor(.orange)
-                    .font(.system(size: 12))
-                    .listRowBackground(Color.clear)
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(e, systemImage: "exclamationmark.triangle")
+                        .foregroundColor(.orange)
+                        .font(.system(size: 12))
+                    Button("重试") { Task { await load() } }
+                        .font(.caption)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("重新加载可遥控设备")
+                }
+                .listRowBackground(Color.clear)
             }
-            if targets.isEmpty {
-                Text(loading ? "加载中…" : "没有可遥控的设备（需要先在别的设备上绑定同一个服务端）")
+            if targets.isEmpty && !loading {
+                Text("没有可遥控的设备（需要先在别的设备上绑定同一个服务端）")
                     .foregroundColor(.gray)
                     .font(.system(size: 13))
                     .listRowBackground(Color.clear)
+            }
+            if loading && targets.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在加载设备…").foregroundColor(.gray).font(.system(size: 13))
+                }
+                .listRowBackground(Color.clear)
             }
             ForEach(targets) { t in
                 Button {
@@ -69,14 +79,18 @@ struct RemoteView: View {
                             Text(t.name).foregroundColor(.white)
                             Text(t.online ? "在线" : "离线")
                                 .font(.system(size: 11))
-                                .foregroundColor(t.online ? .green : .gray)
+                                .foregroundColor(t.online ? Color(red: 0.176, green: 0.831, blue: 0.749) : .gray)
                         }
                         Spacer()
                         if t.online {
                             Image(systemName: "chevron.right").foregroundColor(.gray)
                         }
                     }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(t.name)，\(t.online ? "在线" : "离线")")
                 .listRowBackground(Color.white.opacity(0.04))
             }
         }
@@ -85,40 +99,42 @@ struct RemoteView: View {
     }
 
     private func pad(for t: RemoteTarget) -> some View {
-        VStack(spacing: 18) {
-            Text(tip.isEmpty ? "点按发送按键" : tip)
-                .font(.system(size: 12))
-                .foregroundColor(.gray)
+        ScrollView {
+            VStack(spacing: 18) {
+                Text(tip.isEmpty ? "点按发送按键" : tip)
+                    .font(.system(size: 12))
+                    .foregroundColor(.gray)
+                    .accessibilityLabel("状态：\(tip.isEmpty ? "点按发送按键" : tip)")
 
-            VStack(spacing: 8) {
-                keyButton(t, "up", "chevron.up")
-                HStack(spacing: 8) {
-                    keyButton(t, "left", "chevron.left")
-                    keyButton(t, "ok", "checkmark")
-                    keyButton(t, "right", "chevron.right")
+                VStack(spacing: 8) {
+                    keyButton(t, "up", "chevron.up", "上")
+                    HStack(spacing: 8) {
+                        keyButton(t, "left", "chevron.left", "左")
+                        keyButton(t, "ok", "checkmark", "确定")
+                        keyButton(t, "right", "chevron.right", "右")
+                    }
+                    keyButton(t, "down", "chevron.down", "下")
                 }
-                keyButton(t, "down", "chevron.down")
-            }
 
-            HStack(spacing: 12) {
-                keyButton(t, "back", "arrow.uturn.backward")
-                keyButton(t, "menu", "line.3.horizontal")
-                keyButton(t, "home", "house")
-            }
+                HStack(spacing: 12) {
+                    keyButton(t, "back", "arrow.uturn.backward", "返回")
+                    keyButton(t, "menu", "line.3.horizontal", "菜单")
+                    keyButton(t, "home", "house", "主页")
+                }
 
-            HStack(spacing: 12) {
-                keyButton(t, "volume_down", "speaker.minus")
-                keyButton(t, "volume_up", "speaker.plus")
+                HStack(spacing: 12) {
+                    keyButton(t, "volume_down", "speaker.minus", "音量减")
+                    keyButton(t, "volume_up", "speaker.plus", "音量加")
+                }
             }
-
-            Spacer()
+            .padding(.top, 12)
+            .padding(.horizontal, 12)
         }
-        .padding(.top, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(red: 0.043, green: 0.055, blue: 0.067))
     }
 
-    private func keyButton(_ t: RemoteTarget, _ key: String, _ icon: String) -> some View {
+    private func keyButton(_ t: RemoteTarget, _ key: String, _ icon: String, _ label: String) -> some View {
         Button {
             Task { await send(t, key) }
         } label: {
@@ -128,7 +144,10 @@ struct RemoteView: View {
                 .background(Color.white.opacity(0.08))
                 .cornerRadius(12)
                 .foregroundColor(.white)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel(label)
+        .accessibilityHint("向 \(t.name) 发送\(label)按键")
     }
 
     private func send(_ t: RemoteTarget, _ key: String) async {

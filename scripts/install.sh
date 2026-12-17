@@ -15,7 +15,7 @@
 #   --dir <路径>           安装目录（默认 /opt/litv）
 #   --port <端口>          宿主机端口（默认 28027）
 #   --localhost            只绑 127.0.0.1（交给 1Panel 反代）
-#   --auto-upgrade <when>  装完顺手开自动升级：daily | weekly | off | 04:30
+#   --auto-upgrade <when>  装完顺手开自动升级：daily | off | HH:MM（24 小时制，每天一次）
 #   --yes                  全用默认值，不问问题
 #
 # 做的事：
@@ -41,17 +41,21 @@ BIND="127.0.0.1"
 AUTO_UPGRADE=""
 YES=0
 LIST_ONLY=0
-CLI_URL="${LITV_CLI_URL:-https://raw.githubusercontent.com/ybd156/litv/main/scripts/litv}"
+# litv 管理命令从固定 release tag 下载，并用同 tag 的 scripts/SHA256SUMS 校验；
+# 可用 LITV_CLI_URL / LITV_CLI_SHA256 覆盖（自测或私有镜像）。
+CLI_TAG="${LITV_CLI_TAG:-}"
+CLI_URL="${LITV_CLI_URL:-}"
+CLI_SHA256="${LITV_CLI_SHA256:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --dir) DIR="$2"; shift 2 ;;
-    --port) PORT="$2"; shift 2 ;;
-    --version) VERSION="$2"; shift 2 ;;
+    --dir) [ $# -ge 2 ] || { echo "--dir 需要一个路径参数" >&2; exit 2; }; DIR="$2"; shift 2 ;;
+    --port) [ $# -ge 2 ] || { echo "--port 需要一个端口参数" >&2; exit 2; }; PORT="$2"; shift 2 ;;
+    --version) [ $# -ge 2 ] || { echo "--version 需要一个版本号" >&2; exit 2; }; VERSION="$2"; shift 2 ;;
     --list) LIST_ONLY=1; shift ;;
     --public) BIND="0.0.0.0"; shift ;;
     --localhost|--bind-local) BIND="127.0.0.1"; shift ;;
-    --auto-upgrade) AUTO_UPGRADE="${2:-daily}"; shift 2 ;;
+    --auto-upgrade) [ $# -ge 2 ] || { echo "--auto-upgrade 需要一个值（daily|off|HH:MM）" >&2; exit 2; }; AUTO_UPGRADE="$2"; shift 2 ;;
     --yes|-y) YES=1; shift ;;
     -h|--help)
       sed -n '2,30p' "$0" 2>/dev/null || echo "见 https://github.com/ybd156/litv/blob/main/docs/deploy/1panel.md"
@@ -63,6 +67,34 @@ done
 say() { printf '\033[36m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*"; }
 die() { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- 参数校验
+case "$PORT" in *[!0-9]*|'') die "端口必须是 1-65535 的数字：$PORT" ;; esac
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then die "端口超出范围 1-65535：$PORT"; fi
+case "$BIND" in 127.0.0.1|0.0.0.0) ;; *) die "绑定地址非法：$BIND" ;; esac
+case "$DIR" in /*) ;; *) die "安装目录必须是绝对路径：$DIR" ;; esac
+case "$DIR" in *$'\n'*|*$'\r'*) die "安装目录含非法控制字符" ;; esac
+if command -v realpath >/dev/null 2>&1; then
+  CANON_DIR="$(realpath -m -- "$DIR" 2>/dev/null || true)"
+  [ -n "$CANON_DIR" ] || die "无法解析安装目录：$DIR"
+  [ "$CANON_DIR" != "/" ] || die "安装目录不能是 /"
+  [ "$CANON_DIR" = "$DIR" ] || die "安装目录请使用规范路径（$DIR -> $CANON_DIR，不要含 /../ 或 .）"
+  DIR="$CANON_DIR"
+fi
+[ -L "$DIR" ] && die "安装目录不能是符号链接：$DIR"
+if [ -e "$DIR" ] && [ ! -d "$DIR" ]; then die "安装目录已存在但不是目录：$DIR"; fi
+case "$AUTO_UPGRADE" in
+  "") ;;
+  daily|on|1|off|0|no) ;;
+  weekly) die "--auto-upgrade weekly 不受支持：自动升级目前是每天一次，请用 daily 或 HH:MM（例如 04:30），或先装完再手动配置" ;;
+  *) printf '%s' "$AUTO_UPGRADE" | grep -Eq '^([01][0-9]|2[0-3]):[0-5][0-9]$' || die "--auto-upgrade 只支持 daily | off | HH:MM（当前：$AUTO_UPGRADE）" ;;
+esac
+case "$VERSION" in
+  ""|latest) ;;
+  *[!0-9.]*|.*|*.|*..*) die "版本号格式非法：$VERSION（应为 x.y.z 或留空）" ;;
+  *) printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die "版本号格式非法：$VERSION（应为 x.y.z）" ;;
+esac
+case "$IMAGE" in *$'\n'*|*$'\r'*|'') die "镜像名非法" ;; esac
 
 # ---------------------------------------------------------------- 版本列表
 # 匿名拉 GHCR 的 tag（包是 public，不需要 docker login）
@@ -129,6 +161,10 @@ if [ -z "$VERSION" ]; then
   NEWEST="$(list_versions 2>/dev/null | head -n1 || true)"
   VERSION="${NEWEST:-latest}"
   say "==> 默认安装最新版本 ${VERSION}"
+fi
+
+if [ "$VERSION" = "latest" ]; then
+  die "只拿到 latest 标签，无法确定固定版本。请显式指定 --version x.y.z，或检查到 ghcr.io 的网络后重试"
 fi
 
 command -v docker >/dev/null 2>&1 || die "没有 docker。1Panel 里先在「应用商店」装 Docker，或 apt install docker.io"
@@ -245,6 +281,11 @@ YAML
 fi
 
 say "==> 写编排文件 $DIR/docker-compose.yml"
+OLD_COMPOSE=""
+if [ -f "$DIR/docker-compose.yml" ]; then
+  OLD_COMPOSE="$DIR/docker-compose.yml.bak.$(date +%s)"
+  cp -f "$DIR/docker-compose.yml" "$OLD_COMPOSE"
+fi
 cat > "$DIR/docker-compose.yml" <<YAML
 services:
   litv:
@@ -254,28 +295,73 @@ services:
     ports:
       - "$BIND:$PORT:28027"
     volumes:
-      - $DIR/data:/app/data
+      - "$DIR/data:/app/data"
     environment:
       TZ: Asia/Shanghai
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:28027/api/v1/health"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 YAML
 
 # 给 litv 管理命令用的状态文件（端口/绑定/镜像仓库），别手工改
+conf_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 cat > "$DIR/.litv.conf" <<CONF
 # 由 install.sh 生成，litv 命令读取它
-LITV_DIR=$DIR
+LITV_DIR="$(conf_escape "$DIR")"
 LITV_PORT=$PORT
-LITV_BIND=$BIND
-LITV_IMAGE=$IMAGE
+LITV_BIND="$BIND"
+LITV_IMAGE="$IMAGE"
 CONF
+chmod 600 "$DIR/.litv.conf" 2>/dev/null || true
 
 say "==> 装管理命令 litv"
-if curl -fsSL "$CLI_URL" -o "$DIR/litv" 2>/dev/null && [ -s "$DIR/litv" ]; then
+if [ -z "$CLI_TAG" ]; then
+  if [ -n "$VERSION" ] && [ "$VERSION" != "latest" ]; then CLI_TAG="v$VERSION"; else CLI_TAG="v0.1.24"; fi
+fi
+if [ -z "$CLI_URL" ]; then
+  CLI_URL="https://raw.githubusercontent.com/ybd156/litv/${CLI_TAG}/scripts/litv"
+fi
+CLI_TMP="$(mktemp)"
+CLI_OK=0
+if curl -fsSL --connect-timeout 15 "$CLI_URL" -o "$CLI_TMP" 2>/dev/null && [ -s "$CLI_TMP" ]; then
+  EXPECT_SHA="$CLI_SHA256"
+  if [ -z "$EXPECT_SHA" ]; then
+    SUMS_URL="https://raw.githubusercontent.com/ybd156/litv/${CLI_TAG}/scripts/SHA256SUMS"
+    SUMS_TXT="$(curl -fsSL --connect-timeout 15 "$SUMS_URL" 2>/dev/null || true)"
+    EXPECT_SHA="$(printf '%s\n' "$SUMS_TXT" | awk '$2 ~ /(^|\/)litv$/ || $2 ~ /\*litv$/ {print $1; exit}')"
+  fi
+  if [ -z "$EXPECT_SHA" ]; then
+    warn "    取不到 scripts/SHA256SUMS（tag ${CLI_TAG}），拒绝安装未校验的 litv 命令"
+  elif ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    warn "    缺少 sha256sum/shasum，拒绝安装未校验的 litv 命令"
+  else
+    if command -v sha256sum >/dev/null 2>&1; then GOT_SHA="$(sha256sum "$CLI_TMP" | awk '{print $1}')"; else GOT_SHA="$(shasum -a 256 "$CLI_TMP" | awk '{print $1}')"; fi
+    if [ "$GOT_SHA" = "$EXPECT_SHA" ]; then
+      CLI_OK=1
+    else
+      warn "    litv 命令 sha256 不匹配（期望 ${EXPECT_SHA}，实际 ${GOT_SHA}），已丢弃"
+    fi
+  fi
+else
+  warn "    下载 litv 命令失败（$CLI_URL）"
+fi
+if [ "$CLI_OK" = "1" ]; then
+  mv -f "$CLI_TMP" "$DIR/litv"
   chmod +x "$DIR/litv"
   if [ -w /usr/local/bin ] || [ "$(id -u)" = "0" ]; then
     ln -sf "$DIR/litv" /usr/local/bin/litv 2>/dev/null && say "    已链到 /usr/local/bin/litv"
@@ -283,14 +369,29 @@ if curl -fsSL "$CLI_URL" -o "$DIR/litv" 2>/dev/null && [ -s "$DIR/litv" ]; then
     warn "    没权限写 /usr/local/bin，用 $DIR/litv 调用（或手工加 PATH）"
   fi
 else
-  warn "    下载 litv 命令失败（$CLI_URL），稍后可手动补：curl -fsSL $CLI_URL -o $DIR/litv && chmod +x $DIR/litv"
+  rm -f "$CLI_TMP"
+  warn "    未安装 litv 管理命令；可手工下载 tag ${CLI_TAG} 的 scripts/litv 并核对 SHA256SUMS 后放到 $DIR/litv"
 fi
 
+rollback_install() {
+  warn "回滚：$1"
+  if [ -n "$OLD_COMPOSE" ] && [ -f "$OLD_COMPOSE" ]; then
+    cp -f "$OLD_COMPOSE" "$DIR/docker-compose.yml"
+    docker compose -f "$DIR/docker-compose.yml" up -d >/dev/null 2>&1 || warn "回滚启动也失败了，请手工检查：docker compose -f $DIR/docker-compose.yml logs --tail 50"
+  fi
+  exit 1
+}
+
 say "==> 拉镜像 $IMAGE:$VERSION"
-docker compose -f "$DIR/docker-compose.yml" pull
+if ! docker compose -f "$DIR/docker-compose.yml" pull; then
+  rollback_install "镜像拉取失败（$IMAGE:$VERSION）"
+fi
 
 say "==> 启动"
-docker compose -f "$DIR/docker-compose.yml" up -d
+if ! docker compose -f "$DIR/docker-compose.yml" up -d; then
+  docker compose -f "$DIR/docker-compose.yml" logs --tail 30 2>/dev/null || true
+  rollback_install "docker compose up 失败"
+fi
 
 say "==> 等健康检查（最多 90 秒）"
 ok=0
@@ -304,6 +405,7 @@ if [ "$ok" = "1" ]; then
   say "✅ 起来了"
 else
   warn "⚠️  健康检查没通过，先看日志："
+  docker compose -f "$DIR/docker-compose.yml" logs --tail 30 2>/dev/null || true
   echo "   docker compose -f $DIR/docker-compose.yml logs --tail 50"
 fi
 
@@ -312,10 +414,8 @@ if [ -n "$AUTO_UPGRADE" ]; then
   AT="04:30"
   case "$AUTO_UPGRADE" in
     daily|on|1) AT="04:30" ;;
-    weekly) AT="04:30" ;;
     off|0|no) AT="" ;;
-    [0-9]*:[0-9]*) AT="$AUTO_UPGRADE" ;;
-    *) AT="04:30" ;;
+    *) AT="$AUTO_UPGRADE" ;;
   esac
   if [ -x "$DIR/litv" ]; then
     if [ -n "$AT" ]; then

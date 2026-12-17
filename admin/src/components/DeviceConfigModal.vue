@@ -16,6 +16,7 @@ import * as devicesApi from '@/api/modules/devices'
 import type { AspectMode, DecodeMode, Device, DeviceConfig } from '@/api/types'
 import { toErrorMessage } from '@/api/errors'
 import { toast } from '@/utils/feedback'
+import { canWrite } from '@/session'
 
 const props = defineProps<{ show: boolean; device: Device | null }>()
 const emit = defineEmits<{
@@ -60,6 +61,10 @@ watch(
 )
 
 async function submit(): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前为只读访问，不能下发设备配置')
+    return
+  }
   const d = props.device
   if (!d) return
   saving.value = true
@@ -121,7 +126,7 @@ async function submit(): Promise<void> {
     <template #footer>
       <NSpace justify="end">
         <NButton quaternary @click="emit('update:show', false)">取消</NButton>
-        <NButton type="primary" :loading="saving" @click="submit">下发配置</NButton>
+        <NButton type="primary" :loading="saving" :disabled="!canWrite" @click="submit">下发配置</NButton>
       </NSpace>
     </template>
   </NModal>

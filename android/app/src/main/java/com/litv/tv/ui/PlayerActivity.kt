@@ -1800,7 +1800,7 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
                 switchTip.visibility = View.VISIBLE
                 return
             }
-            Thread {
+            companionIo.execute {
                 // 不走直连：该 CDN 对播放器发的请求一律 403（Exo/VLC 都试过），
                 // 但 App 自己的 HttpURLConnection 能拉（m3u8 200、分片 2135KB 实测）。
                 // 所以把播放地址指向本地代理，真实请求由代理代发。
@@ -1835,7 +1835,7 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
                         renderInfoBar()
                     }
                 }
-            }.start()
+            }
             return
         }
 
@@ -5003,6 +5003,11 @@ class PlayerActivity : AppCompatActivity(), PlayerManager.Callback {
     }
 
     companion object {
+        /** Activity 共享的后台 IO 队列（进程生命周期，守护线程，空闲自动回收）。 */
+        private val companionIo = java.util.concurrent.Executors.newCachedThreadPool { r ->
+            Thread(r, "player-io").apply { isDaemon = true }
+        }
+
         /** 取地址失败：网络恢复后最多重试几次、每次间隔多久。 */
         private const val ADDR_RETRY_MAX = 5
         private const val ADDR_RETRY_INTERVAL_MS = 5_000L

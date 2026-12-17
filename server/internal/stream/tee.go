@@ -98,13 +98,21 @@ func (u *Upstream) teeMaybe(chunk []byte) {
 
 // startTee 抢一个全局名额并拉起写协程。返回 false 表示没名额，本次不 tee。
 func (u *Upstream) startTee() bool {
-	if !u.teeOn.CompareAndSwap(false, true) {
+	// 与 stopTee 串行。旧实现先 CAS teeOn 再 acquire：
+	//   startTee: CAS(true) → (此时 close 调 stopTee: teeOn=true → release 空池)
+	//   → acquire 成功拉起写协程，但名额再也没人归还（池容量被永久泄漏）。
+	u.teeMu.Lock()
+	defer u.teeMu.Unlock()
+	if u.teeClosed {
+		return false
+	}
+	if u.teeOn.Load() {
 		return true // 已经在跑
 	}
 	if !u.opts.tee.acquire() {
-		u.teeOn.Store(false)
 		return false
 	}
+	u.teeOn.Store(true)
 	go u.teeLoop()
 	return true
 }
@@ -129,12 +137,17 @@ func (u *Upstream) teeLoop() {
 // tee_dropped，不会重新拉起协程（否则每条数据都会新建一个立刻退出的
 // 协程，还会漏掉一个全局名额）。
 func (u *Upstream) stopTee() {
-	u.teeOnce.Do(func() {
-		if u.teeDone != nil {
-			close(u.teeDone)
-		}
-		if u.teeOn.Load() {
-			u.opts.tee.release()
-		}
-	})
+	u.teeMu.Lock()
+	defer u.teeMu.Unlock()
+	if u.teeClosed {
+		return
+	}
+	u.teeClosed = true
+	// 只归还确实占着的名额；与 startTee 同一把锁保证不会释放空池/泄漏。
+	if u.teeOn.Swap(false) {
+		u.opts.tee.release()
+	}
+	if u.teeDone != nil {
+		close(u.teeDone)
+	}
 }

@@ -38,6 +38,7 @@ const items = ref<logosApi.LogoItem[]>([])
 const total = ref(0)
 const loading = ref(false)
 const error = ref('')
+const refreshError = ref('')
 const filter = ref<'all' | 'remote' | 'local' | 'none'>('all')
 const keyword = ref('')
 const page = ref(1)
@@ -50,6 +51,9 @@ const status = ref<logosApi.LogoCacheStatus | null>(null)
 const busy = ref(false)
 const oneBusy = ref(0)
 let poll: number | undefined
+let pollInFlight = false
+let pollController: AbortController | null = null
+let loadGeneration = 0
 
 /**
  * 台标源：和「源」一样的实体——可增删改、可停用、有优先级。
@@ -105,6 +109,18 @@ function openEdit(row: logosApi.LogoSource): void {
 }
 
 async function saveSource(): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限')
+    return
+  }
+  if (!srcForm.value.name.trim()) {
+    toast.warning('请填写台标源名称')
+    return
+  }
+  if (!srcForm.value.url_template.includes('%s')) {
+    toast.warning('地址模板里必须包含 %s（频道名的位置）')
+    return
+  }
   srcSaving.value = true
   try {
     if (srcEditId.value > 0) {
@@ -124,6 +140,7 @@ async function saveSource(): Promise<void> {
 }
 
 async function removeSource(row: logosApi.LogoSource): Promise<void> {
+  if (!canWrite.value) return
   try {
     await logosApi.deleteLogoSource(row.id)
     toast.success(`已删除「${row.name}」`)
@@ -135,6 +152,7 @@ async function removeSource(row: logosApi.LogoSource): Promise<void> {
 
 /** 列表里直接开关：改完立刻生效，探测时按 enabled 过滤。 */
 async function toggleSource(row: logosApi.LogoSource, on: boolean): Promise<void> {
+  if (!canWrite.value) return
   try {
     await logosApi.updateLogoSource(row.id, {
       name: row.name,
@@ -153,8 +171,12 @@ const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const running = computed(() => status.value?.running === true)
 
 async function load(quiet = false): Promise<void> {
+  const gen = ++loadGeneration
   if (!quiet) loading.value = true
-  error.value = ''
+  if (!quiet) {
+    error.value = ''
+    refreshError.value = ''
+  }
   try {
     const r = await logosApi.listLogos({
       filter: filter.value,
@@ -162,12 +184,19 @@ async function load(quiet = false): Promise<void> {
       limit: pageSize,
       offset: (page.value - 1) * pageSize,
     })
+    if (gen !== loadGeneration) return
     items.value = r.items
     total.value = r.total
+    error.value = ''
+    refreshError.value = ''
   } catch (e) {
-    error.value = toErrorMessage(e)
+    if (gen !== loadGeneration) return
+    const msg = toErrorMessage(e)
+    // 静默刷新（缓存结束后的列表更新）失败时保留旧列表，只提示刷新失败
+    if (quiet && items.value.length > 0) refreshError.value = msg
+    else error.value = msg
   } finally {
-    loading.value = false
+    if (gen === loadGeneration) loading.value = false
   }
 }
 
@@ -177,25 +206,53 @@ function resetAndLoad(): void {
   void load()
 }
 
+function stopPolling(): void {
+  window.clearInterval(poll)
+  poll = undefined
+  pollController?.abort()
+  pollController = null
+  pollInFlight = false
+}
+
+async function pollTick(): Promise<void> {
+  // 标签页不可见 / 上一轮还没回来时不重复发请求
+  if (document.hidden || pollInFlight) return
+  pollInFlight = true
+  const ctrl = new AbortController()
+  pollController = ctrl
+  try {
+    const s = await logosApi.logoCacheStatus(ctrl.signal)
+    if (ctrl.signal.aborted) return
+    status.value = s
+    if (!s.running) {
+      window.clearInterval(poll)
+      poll = undefined
+      await load(true)
+    }
+  } catch {
+    // 轮询失败（含切到后台被主动中止）不弹 toast：下一次会自己好
+  } finally {
+    if (pollController === ctrl) {
+      pollController = null
+      pollInFlight = false
+    }
+  }
+}
+
 /** 轮询进度；`running=false` 时收尾并重载列表（缩略图要换成本地那张）。 */
 function startPolling(): void {
   window.clearInterval(poll)
-  poll = window.setInterval(async () => {
-    try {
-      const s = await logosApi.logoCacheStatus()
-      status.value = s
-      if (!s.running) {
-        window.clearInterval(poll)
-        poll = undefined
-        await load(true)
-      }
-    } catch {
-      // 轮询失败不弹 toast：网络抖一下不该刷屏，下一次会自己好
-    }
-  }, 1500)
+  poll = window.setInterval(() => void pollTick(), 1500)
+  void pollTick()
+}
+
+function onVisibilityChange(): void {
+  // 回到前台立刻补一次进度；后台期间定时器回调会直接跳过
+  if (!document.hidden && poll !== undefined) void pollTick()
 }
 
 async function cacheAll(): Promise<void> {
+  if (!canWrite.value) return
   busy.value = true
   try {
     await logosApi.startLogoCache()
@@ -209,7 +266,7 @@ async function cacheAll(): Promise<void> {
 }
 
 async function cacheSelected(): Promise<void> {
-  if (selected.value.length === 0) return
+  if (!canWrite.value || selected.value.length === 0) return
   busy.value = true
   try {
     await logosApi.startLogoCache([...selected.value])
@@ -223,6 +280,7 @@ async function cacheSelected(): Promise<void> {
 }
 
 async function cacheOne(row: logosApi.LogoItem): Promise<void> {
+  if (!canWrite.value) return
   oneBusy.value = row.channel_id
   try {
     await logosApi.startLogoCache([row.channel_id])
@@ -242,6 +300,7 @@ async function cacheOne(row: logosApi.LogoItem): Promise<void> {
  * 服务端只填空值，不会覆盖已经手动上传或缓存过的台标。
  */
 async function backfill(): Promise<void> {
+  if (!canWrite.value) return
   busy.value = true
   try {
     // library=true：跨源继承之后，再按频道名去公共台标库探测一轮。
@@ -336,7 +395,7 @@ const columns = computed<DataTableColumns<logosApi.LogoItem>>(() => [
         {
           size: 'tiny',
           secondary: true,
-          disabled: !canWrite || running.value || row.kind !== 'remote',
+          disabled: !canWrite.value || running.value || row.kind !== 'remote',
           loading: oneBusy.value === row.channel_id,
           onClick: () => void cacheOne(row),
         },
@@ -365,7 +424,7 @@ const srcColumns = computed<DataTableColumns<logosApi.LogoSource>>(() => [
       h(NSwitch, {
         size: 'small',
         value: row.enabled,
-        disabled: !canWrite,
+        disabled: !canWrite.value,
         'onUpdate:value': (v: boolean) => void toggleSource(row, v),
       }),
   },
@@ -377,7 +436,7 @@ const srcColumns = computed<DataTableColumns<logosApi.LogoSource>>(() => [
       h('div', { style: 'display:flex;gap:6px' }, [
         h(
           NButton,
-          { size: 'tiny', secondary: true, disabled: !canWrite, onClick: () => openEdit(row) },
+          { size: 'tiny', secondary: true, disabled: !canWrite.value, onClick: () => openEdit(row) },
           { default: () => '编辑' },
         ),
         h(
@@ -385,7 +444,7 @@ const srcColumns = computed<DataTableColumns<logosApi.LogoSource>>(() => [
           { onPositiveClick: () => void removeSource(row) },
           {
             trigger: () =>
-              h(NButton, { size: 'tiny', quaternary: true, disabled: !canWrite }, { default: () => '删除' }),
+              h(NButton, { size: 'tiny', quaternary: true, disabled: !canWrite.value }, { default: () => '删除' }),
             default: () => `删除「${row.name}」？已补上的台标不受影响。`,
           },
         ),
@@ -406,6 +465,7 @@ function onFilter(v: string | number): void {
 onMounted(() => {
   void load()
   void loadSources()
+  document.addEventListener('visibilitychange', onVisibilityChange)
   void logosApi
     .logoCacheStatus()
     .then((s) => {
@@ -415,7 +475,10 @@ onMounted(() => {
     .catch(() => {})
 })
 
-onUnmounted(() => window.clearInterval(poll))
+onUnmounted(() => {
+  stopPolling()
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
 </script>
 
 <template>
@@ -508,6 +571,7 @@ onUnmounted(() => window.clearInterval(poll))
     <StateBlock
       :loading="loading && items.length === 0"
       :error="error"
+      :stale-error="refreshError"
       :empty="!loading && !error && items.length === 0"
       empty-title="没有符合条件的频道"
       empty-hint="换个筛选条件或清掉搜索词试试。"

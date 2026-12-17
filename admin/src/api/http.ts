@@ -1,5 +1,5 @@
 import { ApiError, messageForCode } from './errors'
-import { mockEnabled, mockRequest } from './mock'
+import { mockEnabled } from './mockMode'
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE'
 
@@ -7,6 +7,8 @@ export interface RequestOptions {
   method?: HttpMethod
   body?: unknown
   query?: Record<string, unknown>
+  /** 取消信号：页面卸载 / 新请求覆盖时中止旧请求，避免旧响应写回界面 */
+  signal?: AbortSignal
   /**
    * 静默：失败时不弹全局错误提示。
    *
@@ -56,12 +58,18 @@ export function setUnauthorizedHandler(fn: (() => void) | null): void {
   unauthorizedHandler = fn
 }
 
+/** 让非信封接口（如源原始字节）在 401 时也走统一未认证处理 */
+export function raiseUnauthorized(): void {
+  unauthorizedHandler?.()
+}
+
 function notifyError(msg: string): void {
   if (errorNotifier) errorNotifier(msg)
 }
 
 /** 应急登录的 token 存 localStorage（正常从飞牛桌面进来不需要） */
-const TOKEN_KEY = 'litv_admin_token'
+export const ADMIN_TOKEN_KEY = 'litv_admin_token'
+const TOKEN_KEY = ADMIN_TOKEN_KEY
 
 export function adminToken(): string {
   try {
@@ -99,8 +107,13 @@ function looksLikeEnvelope(v: unknown): v is EnvelopeLike {
 export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const method = opts.method ?? 'GET'
 
-  if (mockEnabled()) {
-    return mockRequest<T>(path, method, opts)
+  // ★ 编译期常量门禁：生产构建里 DEV 与 __MOCK_MODE__ 都是 false，
+  // Rollup 能整块摇掉动态 import，产物不含 mock 分块。
+  if (import.meta.env.DEV || __MOCK_MODE__) {
+    if (mockEnabled()) {
+      const { mockRequest } = await import('./mock')
+      return mockRequest<T>(path, method, opts)
+    }
   }
 
   const url = apiUrl(path, opts.query)
@@ -108,6 +121,7 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
     method,
     credentials: 'same-origin',
     headers: { Accept: 'application/json' },
+    signal: opts.signal,
   }
   // 应急登录拿到的 token（网关不可用时用密码登录）。
   // 正常从飞牛桌面进来没有这个，身份由网关注入。
@@ -126,6 +140,8 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
   try {
     res = await fetch(url, init)
   } catch (e) {
+    // 主动中止（切页 / 新请求覆盖）不是网络故障：原样抛出，让调用方按代次丢弃
+    if (e instanceof DOMException && e.name === 'AbortError') throw e
     throw fail(new ApiError(0, '连不上服务端，确认 LITV 服务在运行，或刷新页面重试', 0, String(e)), opts.silent)
   }
 
@@ -140,10 +156,31 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
   }
 
   if (looksLikeEnvelope(parsed)) {
-    const code = typeof parsed.code === 'number' ? parsed.code : 0
+    // ★ 信封的 code 必须是数字：缺失 / 字符串 / null 都视为协议错误，
+    // 不能默认成 0（成功）——否则网关错误页或中间层返回 {"code":null} 会被当成功。
+    if (typeof parsed.code !== 'number' || !Number.isFinite(parsed.code)) {
+      const unauthorized = res.status === 401
+      const hint = unauthorized
+        ? '登录态已过期，请从飞牛桌面重新打开本应用'
+        : res.status === 403
+          ? '当前账号没有管理权限，请联系管理员'
+          : `服务端响应格式异常：code 不是数字（HTTP ${res.status}）`
+      throw fail(new ApiError(unauthorized ? 2001 : 0, hint, res.status, text.slice(0, 300)), opts.silent)
+    }
+    const code = parsed.code
     const msg = typeof parsed.msg === 'string' ? parsed.msg : ''
     if (code !== 0) {
       throw fail(new ApiError(code, messageForCode(code, msg), res.status), opts.silent)
+    }
+    // 非 2xx 即使带了 {code:0} 也绝不能当成功：HTTP 层已经失败，业务码可能是陈旧/伪造的
+    if (!res.ok) {
+      const unauthorized = res.status === 401
+      const hint = unauthorized
+        ? '登录态已过期，请从飞牛桌面重新打开本应用'
+        : res.status === 403
+          ? '当前账号没有管理权限，请联系管理员'
+          : msg || `HTTP ${res.status}`
+      throw fail(new ApiError(unauthorized ? 2001 : 0, hint, res.status, text.slice(0, 300)), opts.silent)
     }
     return parsed.data as T
   }
@@ -184,15 +221,16 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
  */
 export interface HttpCallOptions {
   silent?: boolean
+  signal?: AbortSignal
 }
 
 export const http = {
   get: <T>(path: string, query?: Record<string, unknown>, opts?: HttpCallOptions) =>
-    request<T>(path, { method: 'GET', query, silent: opts?.silent }),
+    request<T>(path, { method: 'GET', query, silent: opts?.silent, signal: opts?.signal }),
   post: <T>(path: string, body?: unknown, opts?: HttpCallOptions) =>
-    request<T>(path, { method: 'POST', body, silent: opts?.silent }),
+    request<T>(path, { method: 'POST', body, silent: opts?.silent, signal: opts?.signal }),
   put: <T>(path: string, body?: unknown, opts?: HttpCallOptions) =>
-    request<T>(path, { method: 'PUT', body, silent: opts?.silent }),
+    request<T>(path, { method: 'PUT', body, silent: opts?.silent, signal: opts?.signal }),
   del: <T>(path: string, query?: Record<string, unknown>, opts?: HttpCallOptions) =>
-    request<T>(path, { method: 'DELETE', query, silent: opts?.silent }),
+    request<T>(path, { method: 'DELETE', query, silent: opts?.silent, signal: opts?.signal }),
 }

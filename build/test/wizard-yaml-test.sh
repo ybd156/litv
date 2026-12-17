@@ -57,11 +57,23 @@ CASES=(
     '#hash-start'
     '@at~tilde'
     'quote"mid"dle'
+    $'has\ttab'
+    $'has\x01ctrl'
+    $'has\x1besc'
+    $'has\x7fdel'
 )
 
+PY=""
+for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1; then PY="$cand"; break; fi
+done
 have_py=0
-if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
+if [ -n "$PY" ] && "$PY" -c 'import yaml' >/dev/null 2>&1; then
     have_py=1
+else
+    # 没有 YAML 解析器就无法证明「编码能被真实解析回原值」，
+    # 不能靠字符串形状检查冒充通过。
+    bad "缺少 python3 + PyYAML，无法做真实 YAML 往返验证（pip install pyyaml）"
 fi
 
 for c in "${CASES[@]}"; do
@@ -75,7 +87,7 @@ for c in "${CASES[@]}"; do
     esac
 
     if [ "${have_py}" = "1" ]; then
-        got="$(ENC="${enc}" python3 -c '
+        got="$(ENC="${enc}" PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$PY" -c '
 import os, sys
 import yaml
 enc = os.environ["ENC"]
@@ -92,16 +104,21 @@ sys.stdout.write(v)
         else
             ok "往返一致: ${c}"
         fi
-    else
-        ok "编码为合法双引号标量: ${c}"
     fi
 done
 
-if yaml_dq "$(printf 'a\nb')" >/dev/null 2>&1; then
-    bad "含换行的值没有被拒绝"
-else
-    ok "含换行的值被拒绝"
-fi
+for label in newline cr; do
+    if [ "${label}" = newline ]; then
+        bad_input=$'a\nb'
+    else
+        bad_input=$'a\rb'
+    fi
+    if yaml_dq "${bad_input}" >/dev/null 2>&1; then
+        bad "含 ${label} 的值没有被拒绝"
+    else
+        ok "含 ${label} 的值被拒绝"
+    fi
+done
 
 say ""
 if [ "${fail}" = "0" ]; then

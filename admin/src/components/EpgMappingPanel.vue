@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { canWrite } from '@/session'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { NButton, NCheckbox, NInput, NTag } from 'naive-ui'
 import StateBlock from './StateBlock.vue'
 import Icon from './Icon.vue'
@@ -16,6 +16,17 @@ const coverageWarning = ref("")
 const epgChannels = ref<EpgChannel[]>([])
 const loading = ref(false)
 const error = ref('')
+/** 已有数据时重新加载失败：保留旧列表，只给非阻塞提示 */
+const refreshError = ref('')
+
+/**
+ * 列表分页渲染：频道与 EPG 频道可能各有上千条，全量塞进 DOM 会让拖拽和点选明显发卡。
+ * 筛选始终作用于**全量**数组（保证「只看未匹配」「搜索」结果正确），只是每次多渲染一屏。
+ */
+const PAGE_STEP = 80
+const chLimit = ref(PAGE_STEP)
+const epgLimit = ref(PAGE_STEP)
+let loadGeneration = 0
 /** 服务端没有 GET /epg/channels 时降级：用频道表里出现过的 epg_id 反推 */
 const degraded = ref(false)
 /**
@@ -97,21 +108,51 @@ const filteredEpg = computed(() => {
   )
 })
 
+const visibleChannels = computed(() => filteredChannels.value.slice(0, chLimit.value))
+const visibleEpg = computed(() => filteredEpg.value.slice(0, epgLimit.value))
+const moreChannels = computed(() => Math.max(0, filteredChannels.value.length - visibleChannels.value.length))
+const moreEpg = computed(() => Math.max(0, filteredEpg.value.length - visibleEpg.value.length))
+
+watch([chSearch, onlyUnmatched], () => {
+  chLimit.value = PAGE_STEP
+})
+watch(epgSearch, () => {
+  epgLimit.value = PAGE_STEP
+})
+
 const matchedCount = computed(() => channels.value.filter((c) => c.epg_id).length)
 const unmatchedCount = computed(() => channels.value.length - matchedCount.value)
 
+/** epg_id → 使用该 EPG 频道的频道数：一次遍历建表，避免每行渲染时反复 filter */
+const usageMap = computed(() => {
+  const m = new Map<string, number>()
+  for (const c of channels.value) {
+    if (!c.epg_id) continue
+    m.set(c.epg_id, (m.get(c.epg_id) ?? 0) + 1)
+  }
+  return m
+})
+
+const epgNameMap = computed(() => {
+  const m = new Map<string, string>()
+  for (const e of epgChannels.value) m.set(e.id, e.name)
+  return m
+})
+
 function usage(epgId: string): number {
-  return channels.value.filter((c) => c.epg_id === epgId).length
+  return usageMap.value.get(epgId) ?? 0
 }
 
 function epgName(id?: string | null): string {
   if (!id) return ''
-  return epgChannels.value.find((e) => e.id === id)?.name ?? id
+  return epgNameMap.value.get(id) ?? id
 }
 
 async function load(): Promise<void> {
+  const gen = ++loadGeneration
   loading.value = true
   error.value = ''
+  refreshError.value = ''
   try {
     // 频道要翻页拉全量。以前固定 page:1 size:500：导入 501 个频道后，
     // 第 501 个在映射页里根本不存在，既搜不到也选不到，只能去频道管理里改。
@@ -120,12 +161,14 @@ async function load(): Promise<void> {
     let total = 0
     for (let page = 1; page <= 40; page++) {
       const r = await channelsApi.listChannels({ page, size: SIZE })
+      if (gen !== loadGeneration) return
       total = r.total ?? 0
       const items = r.items ?? []
       all.push(...items)
       if (items.length === 0 || all.length >= total) break
     }
     const [epg] = await Promise.allSettled([epgApi.listEpgChannels()])
+    if (gen !== loadGeneration) return
     channels.value = all
     coverageWarning.value = all.length < total ? `仅加载了 ${all.length}/${total} 个频道` : ''
     if (epg.status === 'fulfilled') {
@@ -144,8 +187,12 @@ async function load(): Promise<void> {
       epgEmpty.value = false
     }
   } catch (e) {
-    error.value = toErrorMessage(e)
+    if (gen !== loadGeneration) return
+    const msg = toErrorMessage(e)
+    if (channels.value.length > 0) refreshError.value = msg
+    else error.value = msg
   } finally {
+    if (gen !== loadGeneration) return
     loading.value = false
     // 自动匹配/按台号匹配之后都要刷新诊断，否则未匹配列表还是旧的
     void loadDiag()
@@ -160,6 +207,10 @@ async function load(): Promise<void> {
  * 塞进去就是 400 —— 之前这个页面的拖拽对应功能在真机上 100% 失败。
  */
 async function assign(channel: Channel, epgId: string): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，无法修改对应关系')
+    return
+  }
   if (channel.epg_id === epgId) return
   try {
     await channelsApi.setChannelEpg(channel.id, epgId)
@@ -179,6 +230,10 @@ async function assign(channel: Channel, epgId: string): Promise<void> {
  * 发字面量 `"null"` 会被当成一个真的 epg id 存进去。
  */
 async function clearMatch(channel: Channel): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，无法解除对应关系')
+    return
+  }
   try {
     await channelsApi.setChannelEpg(channel.id, null)
     channel.epg_id = null
@@ -219,9 +274,27 @@ function onDropOn(epg: EpgChannel): void {
 }
 
 function pickTarget(epg: EpgChannel): void {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，无法修改对应关系')
+    return
+  }
   if (selectedId.value === null) return
   const channel = channels.value.find((c) => c.id === selectedId.value)
   if (channel) void assign(channel, epg.id)
+}
+
+/** 频道列表键盘上下移动选中项（roving selection），Home/End 跳到首尾 */
+function stepChannel(delta: number | 'home' | 'end'): void {
+  const list = filteredChannels.value
+  if (list.length === 0) return
+  const cur = list.findIndex((c) => c.id === selectedId.value)
+  let next: number
+  if (delta === 'home') next = 0
+  else if (delta === 'end') next = list.length - 1
+  else if (cur < 0) next = delta > 0 ? 0 : list.length - 1
+  else next = Math.max(0, Math.min(list.length - 1, cur + delta))
+  selectedId.value = list[next]!.id
+  if (next >= chLimit.value) chLimit.value = next + 1
 }
 
 onMounted(() => {
@@ -235,10 +308,10 @@ onMounted(() => {
     <div class="toolbar">
       <NTag size="small" :bordered="false" type="success">已匹配 {{ matchedCount }}</NTag>
       <NTag size="small" :bordered="false" type="warning">未匹配 {{ unmatchedCount }}</NTag>
-      <NButton size="small" type="primary" :loading="automapping" @click="runAutomap">
+      <NButton size="small" type="primary" :loading="automapping" :disabled="!canWrite" @click="runAutomap">
         自动匹配
       </NButton>
-      <NButton size="small" secondary :loading="byNumbering" @click="runByNumber">
+      <NButton size="small" secondary :loading="byNumbering" :disabled="!canWrite" @click="runByNumber">
         按台号匹配
       </NButton>
       <NButton size="small" secondary :loading="loading" @click="load">
@@ -290,11 +363,20 @@ onMounted(() => {
       </div>
     </div>
 
-    <StateBlock :loading="loading && channels.length === 0" :error="error" :min-height="360" @retry="load">
+    <StateBlock
+      :loading="loading && channels.length === 0"
+      :error="error"
+      :stale-error="refreshError"
+      :min-height="360"
+      @retry="load"
+    >
       <div class="map">
         <section class="col">
           <header class="col-head">
-            <span class="col-title">频道（{{ filteredChannels.length }}）</span>
+            <span class="col-title">
+              频道（{{ filteredChannels.length }}<template v-if="filteredChannels.length > visibleChannels.length">
+                ，已显示 {{ visibleChannels.length }}</template>）
+            </span>
             <NInput v-model:value="chSearch" size="tiny" clearable placeholder="搜频道">
               <template #prefix><Icon name="search" :size="13" /></template>
             </NInput>
@@ -303,7 +385,7 @@ onMounted(() => {
 
           <div class="list" role="listbox" aria-label="频道列表">
             <div
-              v-for="c in filteredChannels"
+              v-for="(c, idx) in visibleChannels"
               :key="c.id"
               class="row"
               :class="{ active: selectedId === c.id, dragging: dragId === c.id }"
@@ -311,12 +393,16 @@ onMounted(() => {
               role="option"
               :aria-selected="selectedId === c.id"
               :aria-label="`${c.name}${c.epg_id ? `，已关联 ${epgName(c.epg_id)}` : '，未匹配'}`"
-              tabindex="0"
+              :tabindex="selectedId === c.id || (selectedId === null && idx === 0) ? 0 : -1"
               @dragstart="onDragStart(c, $event)"
               @dragend="onDragEnd"
               @click="selectedId = selectedId === c.id ? null : c.id"
               @keydown.enter.prevent="selectedId = selectedId === c.id ? null : c.id"
               @keydown.space.prevent="selectedId = selectedId === c.id ? null : c.id"
+              @keydown.arrowdown.prevent="stepChannel(1)"
+              @keydown.arrowup.prevent="stepChannel(-1)"
+              @keydown.home.prevent="stepChannel('home')"
+              @keydown.end.prevent="stepChannel('end')"
             >
               <img v-if="c.logo" :src="c.logo" class="thumb" :alt="c.name" />
               <span v-else class="thumb fallback">{{ c.name.slice(0, 2) }}</span>
@@ -326,9 +412,10 @@ onMounted(() => {
               </NTag>
               <NTag v-else size="tiny" :bordered="false" type="warning" class="tag">未匹配</NTag>
               <button
-                v-if="c.epg_id"
+                v-if="c.epg_id && canWrite"
                 class="unlink"
                 title="解除对应"
+                type="button"
                 :aria-label="`解除 ${c.name} 的节目单关联`"
                 @click.stop="clearMatch(c)"
               >
@@ -336,12 +423,18 @@ onMounted(() => {
               </button>
             </div>
             <p v-if="filteredChannels.length === 0" class="empty">没有符合条件的频道</p>
+            <button v-else-if="moreChannels > 0" type="button" class="more" @click="chLimit += PAGE_STEP">
+              再显示 {{ Math.min(moreChannels, PAGE_STEP) }} 个（剩余 {{ moreChannels }}）
+            </button>
           </div>
         </section>
 
         <section class="col">
           <header class="col-head">
-            <span class="col-title">EPG 频道（{{ filteredEpg.length }}）</span>
+            <span class="col-title">
+              EPG 频道（{{ filteredEpg.length }}<template v-if="filteredEpg.length > visibleEpg.length">
+                ，已显示 {{ visibleEpg.length }}</template>）
+            </span>
             <NInput v-model:value="epgSearch" size="tiny" clearable placeholder="搜 EPG 频道">
               <template #prefix><Icon name="search" :size="13" /></template>
             </NInput>
@@ -352,12 +445,13 @@ onMounted(() => {
 
           <div class="list" role="listbox" aria-label="EPG 频道列表">
             <div
-              v-for="e in filteredEpg"
+              v-for="e in visibleEpg"
               :key="e.id"
               class="row target"
-              :class="{ hover: hoverEpg === e.id }"
+              :class="{ hover: hoverEpg === e.id, readonly: !canWrite }"
               role="option"
               :aria-label="`关联到 ${e.name}（${e.id}）`"
+              :aria-disabled="!canWrite"
               tabindex="0"
               @dragover.prevent="hoverEpg = e.id"
               @dragleave="hoverEpg = hoverEpg === e.id ? null : hoverEpg"
@@ -374,6 +468,9 @@ onMounted(() => {
               <span v-else class="free">空闲</span>
             </div>
             <p v-if="filteredEpg.length === 0" class="empty">没有符合条件的 EPG 频道</p>
+            <button v-else-if="moreEpg > 0" type="button" class="more" @click="epgLimit += PAGE_STEP">
+              再显示 {{ Math.min(moreEpg, PAGE_STEP) }} 个（剩余 {{ moreEpg }}）
+            </button>
           </div>
         </section>
       </div>
@@ -573,5 +670,23 @@ onMounted(() => {
   text-align: center;
   padding: 20px 0;
   margin: 0;
+}
+.more {
+  margin: 2px auto 4px;
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px dashed #2a3a44;
+  background: transparent;
+  color: #8fb3c2;
+  font-size: 12px;
+  cursor: pointer;
+}
+.more:hover {
+  border-color: #1fa2c0;
+  color: #cfeaf3;
+}
+.row.target.readonly {
+  cursor: default;
+  opacity: 0.72;
 }
 </style>

@@ -44,6 +44,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v7
         with:
@@ -68,8 +70,12 @@ jobs:
         # 抓「前端调了一个服务端没注册的路径」——以前只能一个个页面点过去才发现 404。
         run: python3 tools/checks/check-api-contract.py
 
-      - name: 版本号五处一致性（AGENTS.md §11）
-        # 发版前必须同步的五处，靠人记就会漏；漏了 release 会发错版本号。
+      - name: 向导 YAML 标量往返测试
+        # 无 PyYAML 时该脚本会失败而不是跳过：向导写入的密码必须能被真实解析回原值。
+        run: bash build/test/wizard-yaml-test.sh
+
+      - name: 版本号与构建号一致性（AGENTS.md §11）
+        # 发版前必须同步的所有位置 + versionCode/CFBundleVersion 递增。
         run: python3 tools/checks/check-versions.py
 
       - name: 跨端字段级契约（字段名 / 单位 / 语义）
@@ -126,8 +132,11 @@ jobs:
   server:
     name: Go 服务端
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version: "1.23"
@@ -172,8 +181,11 @@ jobs:
   admin:
     name: 管理台
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -193,8 +205,11 @@ jobs:
   android:
     name: Android（TV + 手机同一包）
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: 准备 JDK 17
         uses: actions/setup-java@v6

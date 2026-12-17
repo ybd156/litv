@@ -8,9 +8,13 @@
 # 与 fnOS 版的唯一区别在"入口"：fnOS 靠统一网关的 Unix Socket 提供管理台身份，
 # 这里没有网关，管理台走同一个 TCP 端口的密码登录（auth.admin_password）。
 
-ARG NODE_IMAGE=node:22-bookworm-slim
-ARG GO_IMAGE=golang:1.23-bookworm
-ARG RUNTIME_IMAGE=debian:bookworm-slim
+# 基础镜像按 manifest list digest 固定（多架构索引），与 CI 的 Node 24 / Go 1.23 对齐。
+# 升级基础镜像时同时重跑构建并更新这里与 ffmpeg apt 包版本；ffmpeg 来自 Debian
+# bookworm 官方源，版本随基础镜像 digest 固定，不在 Dockerfile 里硬编码单个 apt 版本
+# （安全更新会替换旧版本导致构建失败），需要精确版本时在 digest 上变更评审。
+ARG NODE_IMAGE=node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+ARG GO_IMAGE=golang:1.23-bookworm@sha256:167053a2bb901972bf2c1611f8f52c44d5fe7e762e5cab213708d82c421614db
+ARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:e67eead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # ---------- 1. 管理台 ----------
 FROM ${NODE_IMAGE} AS admin

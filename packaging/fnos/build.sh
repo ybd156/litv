@@ -16,7 +16,7 @@
 # .build/、dist/、.gitignore 都会被打进安装包。所以永远在干净的副本里打包。
 # =============================================================================
 
-set -uo pipefail
+set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${ROOT}/../.." && pwd)"
@@ -26,7 +26,11 @@ BIN_NAME="litvd"
 DIST_DIR="${ROOT}/dist"
 STAGE="${ROOT}/.build/stage"
 BUILD_DIR="${ROOT}/.build"
-FNPCK_DOWNLOAD_URL="https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64"
+FNPCK_VERSION="1.2.3"
+FNPCK_SHA256="54b97fa7b70968c4d05c79840f5daeff508957d0bb2062fdb0376d00d9615c93"
+FNPCK_DOWNLOAD_URL="https://static2.fnnas.com/fnpack/fnpack-${FNPCK_VERSION}-linux-amd64"
+# 缓存目录：不再往仓库 tools/ 里丢下载物
+FNPCK_CACHE_DIR="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/litv-build"
 
 ARCH="x86"
 DO_BUILD=1
@@ -73,27 +77,54 @@ MANIFEST="${ROOT}/manifest"
 VERSION="$(grep -E '^[[:space:]]*version[[:space:]]*=' "${MANIFEST}" | head -n1 | cut -d= -f2 | tr -d ' \t\r')"
 [ -n "${VERSION}" ] || die "manifest 里没有 version 字段"
 [ -n "${VERSION_OVERRIDE}" ] && VERSION="${VERSION_OVERRIDE}"
+if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    die "版本号必须是 x.y.z 形式（当前: ${VERSION}）"
+fi
+if [ "${DO_BUILD}" = "0" ] && [ -n "${VERSION_OVERRIDE}" ]; then
+    die "--skip-build 不能与 --version 混用：旧二进制里嵌入的是 manifest 版本号"
+fi
 
 # ---------------------------------------------------------------- 2. fnpack
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+    else return 1; fi
+}
+
+verify_fnpack_sha() { # $1=path
+    local got
+    got="$(sha256_of "$1")" || die "缺少 sha256sum/shasum，无法校验 fnpack"
+    if [ "${got}" != "${FNPCK_SHA256}" ]; then
+        die "fnpack sha256 不匹配（期望 ${FNPCK_SHA256}，实际 ${got}）：$1"
+    fi
+}
+
 find_fnpack() {
     if [ -n "${FNPCK}" ] && [ -x "${FNPCK}" ]; then printf '%s' "${FNPCK}"; return 0; fi
-    if [ -x "${REPO_ROOT}/tools/fnpack" ]; then printf '%s' "${REPO_ROOT}/tools/fnpack"; return 0; fi
+    if [ -x "${FNPCK_CACHE_DIR}/fnpack-${FNPCK_VERSION}" ]; then printf '%s' "${FNPCK_CACHE_DIR}/fnpack-${FNPCK_VERSION}"; return 0; fi
     if command -v fnpack >/dev/null 2>&1; then command -v fnpack; return 0; fi
     return 1
 }
 
 if ! FNPCK="$(find_fnpack)"; then
-    c_warn "未找到 fnpack，尝试下载 ${FNPCK_DOWNLOAD_URL}"
-    mkdir -p "${REPO_ROOT}/tools"
+    c_warn "未找到 fnpack，下载固定版本 ${FNPCK_VERSION} 到 ${FNPCK_CACHE_DIR}"
+    command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || die "缺少 sha256sum，无法校验下载物"
+    mkdir -p "${FNPCK_CACHE_DIR}"
+    DL_TMP="$(mktemp "${FNPCK_CACHE_DIR}/fnpack.XXXXXX")"
     if command -v curl >/dev/null 2>&1; then
-        curl -fL --connect-timeout 15 -o "${REPO_ROOT}/tools/fnpack" "${FNPCK_DOWNLOAD_URL}" || true
+        curl -fsSL --connect-timeout 15 -o "${DL_TMP}" "${FNPCK_DOWNLOAD_URL}" || die "下载 fnpack 失败：${FNPCK_DOWNLOAD_URL}"
     elif command -v wget >/dev/null 2>&1; then
-        wget -O "${REPO_ROOT}/tools/fnpack" "${FNPCK_DOWNLOAD_URL}" || true
+        wget -q -O "${DL_TMP}" "${FNPCK_DOWNLOAD_URL}" || die "下载 fnpack 失败：${FNPCK_DOWNLOAD_URL}"
+    else
+        rm -f "${DL_TMP}"
+        die "没有 curl/wget，请手动下载 fnpack ${FNPCK_VERSION} 到 ${FNPCK_CACHE_DIR}/fnpack-${FNPCK_VERSION}（sha256 ${FNPCK_SHA256}）"
     fi
-    [ -s "${REPO_ROOT}/tools/fnpack" ] || die "下载失败，请手动下载后放到 tools/fnpack 并 chmod +x：
-  ${FNPCK_DOWNLOAD_URL}"
-    chmod +x "${REPO_ROOT}/tools/fnpack"
-    FNPCK="${REPO_ROOT}/tools/fnpack"
+    verify_fnpack_sha "${DL_TMP}"
+    chmod +x "${DL_TMP}"
+    mv -f "${DL_TMP}" "${FNPCK_CACHE_DIR}/fnpack-${FNPCK_VERSION}"
+    FNPCK="${FNPCK_CACHE_DIR}/fnpack-${FNPCK_VERSION}"
+else
+    verify_fnpack_sha "${FNPCK}"
 fi
 
 FNPCK_VER="$("${FNPCK}" --help 2>&1 | grep -iE '^Version ' | head -n1 | awk '{print $2}')"
@@ -109,7 +140,10 @@ done
 # desktop_applaunchname 必须与 app/ui/config 的入口 ID 完全一致，且以 appname 开头
 # （后者是 fnpack 的硬校验，前者是官方文档要求，不一致会点开空白页）
 LAUNCH_NAME="$(grep -E '^[[:space:]]*desktop_applaunchname[[:space:]]*=' "${MANIFEST}" | head -n1 | cut -d= -f2 | tr -d ' \t\r')"
-grep -q "\"${LAUNCH_NAME}\"" "${ROOT}/app/ui/config" || die "desktop_applaunchname=${LAUNCH_NAME} 在 app/ui/config 中不存在（两者必须完全一致）"
+case "${LAUNCH_NAME}" in
+    *[!A-Za-z0-9_.-]*|"") die "desktop_applaunchname 含非法字符或为空: '${LAUNCH_NAME}'" ;;
+esac
+grep -Fq "\"${LAUNCH_NAME}\"" "${ROOT}/app/ui/config" || die "desktop_applaunchname=${LAUNCH_NAME} 在 app/ui/config 中不存在（两者必须完全一致）"
 case "${LAUNCH_NAME}" in
     "${APPNAME}".*) ;;
     *) die "入口 ID 必须以 ${APPNAME}. 开头（fnpack 硬校验）: ${LAUNCH_NAME}" ;;
@@ -153,7 +187,10 @@ for ref in ${REFS}; do
         fi
     done
 done
-[ "${MISSING}" = "0" ] && c_ok "i18n 引用完整（$(printf '%s\n' "${REFS}" | grep -c . || true) 个 key）"
+if [ "${MISSING}" != "0" ]; then
+    die "i18n 引用缺失：请补齐 zh-CN 与 en-US 的 key 后再打包"
+fi
+c_ok "i18n 引用完整（$(printf '%s\n' "${REFS}" | grep -c . || true) 个 key）"
 
 # ---------------------------------------------------------------- 5. 管理台静态文件（必须在编译前）
 #
@@ -172,6 +209,24 @@ for cand in "${REPO_ROOT}/web/dist" "${REPO_ROOT}/admin/dist" "${REPO_ROOT}/web/
 done
 
 EMBED_WWW="${REPO_ROOT}/server/internal/web/www"
+BIN_DIR="${ROOT}/app/server"
+
+# 仓库里的 www 与 app/server 二进制是生成物所在路径：构建前备份，退出时恢复，
+# 避免本地构建污染仓库工作树。
+RESTORE_DIR="$(mktemp -d)"
+restore_artifacts() {
+    if [ -d "${RESTORE_DIR}/www" ]; then
+        rm -rf "${EMBED_WWW}"
+        cp -a "${RESTORE_DIR}/www" "${EMBED_WWW}" 2>/dev/null || true
+    fi
+    if [ -d "${RESTORE_DIR}/appserver" ]; then
+        rm -rf "${BIN_DIR}"
+        cp -a "${RESTORE_DIR}/appserver" "${BIN_DIR}" 2>/dev/null || true
+    fi
+}
+[ -d "${EMBED_WWW}" ] && cp -a "${EMBED_WWW}" "${RESTORE_DIR}/www"
+mkdir -p "${BIN_DIR}"
+cp -a "${BIN_DIR}" "${RESTORE_DIR}/appserver"
 
 if [ -n "${WWW_SRC}" ]; then
     c_info "同步管理台产物到 embed 路径..."
@@ -213,7 +268,6 @@ HTML
 fi
 
 # ---------------------------------------------------------------- 6. 二进制
-BIN_DIR="${ROOT}/app/server"
 mkdir -p "${BIN_DIR}"
 
 build_stub() { # $1=GOARCH $2=输出名
@@ -258,12 +312,16 @@ if [ "${DO_BUILD}" = "1" ]; then
         fi
     done
 else
-    c_warn "--skip-build：复用 app/server 下已有的二进制"
+    c_warn "--skip-build：复用 app/server 下已有的二进制（会核对版本号与 manifest 一致）"
 fi
 
 for bin in ${BIN_LIST}; do
     f="${BIN_DIR}/${BIN_NAME}_${bin}"
     [ -s "${f}" ] || die "缺少二进制: ${f}"
+    if [ "${DO_BUILD}" = "0" ]; then
+        # 复用旧二进制时绝不能配新 manifest：二进制里嵌着 main.version
+        grep -aqF "${VERSION}" "${f}" || die "--skip-build 复用的二进制 ${f} 与 manifest 版本 ${VERSION} 不一致，请去掉 --skip-build 重新编译"
+    fi
     c_ok "$(basename "${f}")  $(du -h "${f}" | cut -f1)  $(file -b "${f}" 2>/dev/null | cut -c1-40)"
 done
 
@@ -332,7 +390,14 @@ c_ok "staging 结构自检通过"
 # ---------------------------------------------------------------- 8. fnpack build
 mkdir -p "${DIST_DIR}"
 WORK="$(mktemp -d)"
-trap 'rm -rf "${WORK}"' EXIT
+WORK_DIR_TMP="${WORK}"
+cleanup_all() {
+    rc=$?
+    restore_artifacts
+    rm -rf "${WORK_DIR_TMP}" "${RESTORE_DIR}"
+    exit "${rc}"
+}
+trap cleanup_all EXIT
 c_info "执行 fnpack build ..."
 ( cd "${WORK}" && "${FNPCK}" build -d "${STAGE}" ) || die "fnpack build 失败"
 

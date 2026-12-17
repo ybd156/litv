@@ -31,6 +31,30 @@ body {
   text-rendering: optimizeLegibility;
 }
 
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+::selection {
+  background: rgba(31, 162, 192, 0.35);
+  color: #f4fbfd;
+}
+
+/* 键盘可达性：只对键盘焦点画明显轮廓，鼠标点击不出现多余描边 */
+:where(a, button, [role='button'], [tabindex], input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--litv-brand);
+  outline-offset: 2px;
+}
+
+.n-button:focus-visible,
+.n-base-selection:focus-within {
+  outline: 2px solid var(--litv-brand);
+  outline-offset: 2px;
+}
+
 a {
   color: var(--litv-brand);
   text-decoration: none;
@@ -136,4 +160,23 @@ tr.dragging {
 
 .n-data-table .n-data-table-td {
   vertical-align: middle;
+}
+
+/* 触屏设备上的可点击行/按钮给足高度，避免误触 */
+@media (pointer: coarse) {
+  .n-button {
+    min-height: 32px;
+  }
+}
+
+/* 尊重系统「减少动态效果」设置 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

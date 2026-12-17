@@ -324,7 +324,7 @@ class VlcEngine : PlayerEngine {
         //   首次 dlopen 42MB 的 libvlc.so + 扫描插件要好几秒，在主线程做就是 ANR
         //   （真机日志：Going to pause when pause is already pending，
         //   之后整个 App 冻住、连 logcat 都没有输出）。
-        Thread {
+        VlcPrepare.exec.execute {
             val lib = try {
                 ensureLib(ctx)
             } catch (t: Throwable) {
@@ -336,7 +336,7 @@ class VlcEngine : PlayerEngine {
                 main.post {
                     if (seq == prepareSeq.get()) listener?.onError("VLC 初始化失败")
                 }
-                return@Thread
+                return@execute
             }
             // ★ MediaPlayer 的构造同样是重活（要建 vout/音频输出线程），
             //   必须留在这个后台线程里。只把"绑 Surface + play"放主线程。
@@ -347,10 +347,10 @@ class VlcEngine : PlayerEngine {
                 main.post {
                     if (seq == prepareSeq.get()) listener?.onError("VLC 播放器创建失败")
                 }
-                return@Thread
+                return@execute
             }
             main.post { startOnMain(mp, seq, url, headers, bufferMs, decode) }
-        }.start()
+        }
     }
 
     /**
@@ -885,6 +885,14 @@ class VlcEngine : PlayerEngine {
         val exec: java.util.concurrent.ExecutorService =
             java.util.concurrent.Executors.newSingleThreadExecutor { r ->
                 Thread(r, "vlc-ops").apply { isDaemon = true }
+            }
+    }
+
+    /** 多个 VlcEngine 实例共享的 prepare 队列：避免每次换台/重建 Activity 都新建裸线程。 */
+    private object VlcPrepare {
+        val exec: java.util.concurrent.ExecutorService =
+            java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                Thread(r, "vlc-prepare").apply { isDaemon = true }
             }
     }
 

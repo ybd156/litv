@@ -15,8 +15,10 @@ struct LITVApp: App {
             try audio.setCategory(.playback, mode: .moviePlayback, options: [])
             try audio.setActive(true)
         } catch {
-            NSLog("LITVApp: 配置音频会话失败 \(error.localizedDescription)")
+            LITVLog.error(LITVLog.app, "配置音频会话失败 \(error.localizedDescription)")
         }
+        // 系统级音频打断/路由变化 → 转成 App 内通知，由 PlayerView 按暂停前状态恢复。
+        AudioSessionObserver.shared.start()
 
         // 台标（tvg-logo）由 AsyncImage 加载，走的是系统 URLCache。
         // 默认磁盘只有 10MB，几百张台标很容易被挤掉 —— 表现是「台标一会有一会没有」。
@@ -51,6 +53,75 @@ struct LITVApp: App {
                     session.bootstrap()
                 }
         }
+    }
+}
+
+extension Notification.Name {
+    /// 音频被打断（来电、闹钟、Siri、耳机拔出）开始/结束。
+    static let litvAudioInterruptionBegan = Notification.Name("litv.audio.interruption.began")
+    static let litvAudioInterruptionEnded = Notification.Name("litv.audio.interruption.ended")
+}
+
+/// 监听 AVAudioSession 的 interruption / routeChange 通知并转发。
+///
+/// 规则：只有系统明确给出 `.shouldResume` 时才自动恢复；用户手动暂停或切后台
+/// 造成的暂停不会因为这个通知被重新拉起（玩家状态在 PlayerView 里判定）。
+final class AudioSessionObserver {
+    static let shared = AudioSessionObserver()
+    private var tokens: [NSObjectProtocol] = []
+    private var routePausedByUnplug = false
+
+    func start() {
+        guard tokens.isEmpty else { return }
+        let nc = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+        tokens.append(nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session, queue: .main
+        ) { note in
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            switch type {
+            case .began:
+                nc.post(name: .litvAudioInterruptionBegan, object: nil)
+            case .ended:
+                let optsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let opts = AVAudioSession.InterruptionOptions(rawValue: optsRaw)
+                if opts.contains(.shouldResume) {
+                    try? session.setActive(true)
+                    nc.post(name: .litvAudioInterruptionEnded, object: nil)
+                }
+            @unknown default:
+                break
+            }
+        })
+        tokens.append(nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session, queue: .main
+        ) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+            switch reason {
+            case .oldDeviceUnavailable:
+                // 耳机拔出：按系统建议暂停，之后插回/新设备接入且此前是自动暂停的才恢复
+                self?.routePausedByUnplug = true
+                nc.post(name: .litvAudioInterruptionBegan, object: nil)
+            case .newDeviceAvailable:
+                if self?.routePausedByUnplug == true {
+                    self?.routePausedByUnplug = false
+                    try? session.setActive(true)
+                    nc.post(name: .litvAudioInterruptionEnded, object: nil)
+                }
+            default:
+                break
+            }
+        })
+    }
+
+    deinit {
+        let nc = NotificationCenter.default
+        tokens.forEach { nc.removeObserver($0) }
+        tokens.removeAll()
     }
 }
 

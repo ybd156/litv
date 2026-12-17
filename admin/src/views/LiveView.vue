@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import Hls from 'hls.js'
+import type HlsType from 'hls.js'
 import { NInput, NSpin, NTag, useMessage } from 'naive-ui'
 import { channelsApi, playApi } from '@/api'
 import PageHeader from '@/components/PageHeader.vue'
@@ -27,6 +27,10 @@ interface Channel {
 
 const message = useMessage()
 
+const PAGE_SIZE = 80
+const MAX_NETWORK_RETRIES = 3
+const MAX_MEDIA_RETRIES = 2
+
 const channels = ref<Channel[]>([])
 /** 频道没拉全时的提示文案；空串表示覆盖完整。 */
 const coverageWarning = ref("")
@@ -42,11 +46,12 @@ const fullscreen = ref(false)
 
 const videoEl = ref<HTMLVideoElement | null>(null)
 const stageEl = ref<HTMLElement | null>(null)
-const hls = shallowRef<Hls | null>(null)
+const hls = shallowRef<HlsType | null>(null)
 
 // B05：播放请求的代号。每点一次台就 +1，响应回来时对不上号就丢弃。
 // 用一个普通变量而不是 ref：它只用于判定"这份响应是否还有效"，不需要响应式。
 let playGeneration = 0
+let retryTimer: ReturnType<typeof setTimeout> | null = null
 
 const filtered = computed(() => {
   const k = keyword.value.trim().toLowerCase()
@@ -56,14 +61,27 @@ const filtered = computed(() => {
   )
 })
 
+/** 列表分页渲染：避免一次把几千个频道按钮全部挂进 DOM 拖慢首帧与滚动 */
+const channelLimit = ref(PAGE_SIZE)
+const displayed = computed(() => filtered.value.slice(0, channelLimit.value))
+const hiddenChannelCount = computed(() => Math.max(0, filtered.value.length - displayed.value.length))
+
 const grouped = computed(() => {
   const m = new Map<string, Channel[]>()
-  for (const c of filtered.value) {
+  for (const c of displayed.value) {
     const g = c.group || '未分组'
     if (!m.has(g)) m.set(g, [])
     m.get(g)!.push(c)
   }
   return [...m.entries()]
+})
+
+function showMoreChannels() {
+  channelLimit.value += PAGE_SIZE
+}
+
+watch(keyword, () => {
+  channelLimit.value = PAGE_SIZE
 })
 
 async function loadChannels() {
@@ -113,7 +131,15 @@ async function loadChannels() {
   }
 }
 
+function clearRetryTimer() {
+  if (retryTimer !== null) {
+    clearTimeout(retryTimer)
+    retryTimer = null
+  }
+}
+
 function destroyPlayer() {
+  clearRetryTimer()
   if (hls.value) {
     hls.value.destroy()
     hls.value = null
@@ -133,16 +159,22 @@ async function play(ch: Channel) {
   const gen = ++playGeneration
   playing.value = ch
   playError.value = ''
+  buffering.value = true
   destroyPlayer()
 
   try {
     const info = await playApi.webPlay(ch.id)
     // 回来时已经切到别的台了：这份响应作废，绝不能碰播放器。
     if (gen !== playGeneration) return
+    // hls.js 按需加载：只有真正点播时才下载播放器内核，首屏不再背着整包 hls.js
+    const { default: Hls } = await import('hls.js')
+    if (gen !== playGeneration) return
     const el = videoEl.value
     if (!el) return
 
     if (Hls.isSupported()) {
+      let networkRetries = 0
+      let mediaRetries = 0
       const h = new Hls({
         // 直播低延迟优先：只保留很短的回看缓冲
         liveDurationInfinity: true,
@@ -150,6 +182,14 @@ async function play(ch: Channel) {
         maxBufferLength: 6,
         lowLatencyMode: true,
       })
+      const fail = (msg: string) => {
+        if (gen !== playGeneration) return
+        clearRetryTimer()
+        playError.value = msg
+        buffering.value = false
+        if (hls.value === h) hls.value = null
+        h.destroy()
+      }
       h.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return
         // 已经切台了：这个实例的报错不该影响当前画面
@@ -158,15 +198,38 @@ async function play(ch: Channel) {
           return
         }
         switch (data.type) {
-          case Hls.ErrorTypes.NETWORK_ERROR:
-            h.startLoad()
-            break
+          case Hls.ErrorTypes.NETWORK_ERROR: {
+            if (networkRetries >= MAX_NETWORK_RETRIES) {
+              fail(`播放失败：网络错误重试 ${MAX_NETWORK_RETRIES} 次后仍未恢复（${data.details}），请检查源地址或稍后重试。`)
+              return
+            }
+            networkRetries += 1
+            const delay = 1000 * 2 ** (networkRetries - 1)
+            playError.value = `网络波动，${Math.round(delay / 1000)} 秒后重试（${networkRetries}/${MAX_NETWORK_RETRIES}）…`
+            buffering.value = true
+            clearRetryTimer()
+            retryTimer = setTimeout(() => {
+              retryTimer = null
+              if (gen !== playGeneration || hls.value !== h) return
+              playError.value = ''
+              try {
+                h.startLoad()
+              } catch {
+                fail('播放失败：无法重新连接直播流')
+              }
+            }, delay)
+            return
+          }
           case Hls.ErrorTypes.MEDIA_ERROR:
+            if (mediaRetries >= MAX_MEDIA_RETRIES) {
+              fail(`播放失败：解码错误重试 ${MAX_MEDIA_RETRIES} 次后仍未恢复（${data.details}）`)
+              return
+            }
+            mediaRetries += 1
             h.recoverMediaError()
-            break
+            return
           default:
-            playError.value = `播放失败：${data.details}`
-            h.destroy()
+            fail(`播放失败：${data.details}`)
         }
       })
       h.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -183,11 +246,13 @@ async function play(ch: Channel) {
       el.play().catch(() => {})
     } else {
       playError.value = '这个浏览器不支持 HLS 播放'
+      buffering.value = false
     }
   } catch (e) {
     // 失败也可能是过期的：别让旧请求的错误覆盖新台的状态
     if (gen !== playGeneration) return
     playError.value = e instanceof Error ? e.message : '获取播放地址失败'
+    buffering.value = false
   }
 }
 
@@ -202,31 +267,44 @@ async function toggleFullscreen() {
   const el = stageEl.value
   if (!el) return
   try {
-    if (!document.fullscreenElement) {
+    if (document.fullscreenElement !== el) {
       await el.requestFullscreen()
-      fullscreen.value = true
     } else {
       await document.exitFullscreen()
-      fullscreen.value = false
     }
   } catch {
     message.warning('这个浏览器不支持全屏')
+  } finally {
+    // 以浏览器实际状态为准（用户按 Esc 退出全屏时也要同步按钮图标）
+    syncFullscreen()
   }
+}
+
+/** 全屏状态由 fullscreenchange 事件驱动：Esc / 浏览器手势退出也能同步图标 */
+function syncFullscreen() {
+  fullscreen.value = document.fullscreenElement === stageEl.value
 }
 
 watch(playing, () => {
   buffering.value = true
 })
 
-onMounted(loadChannels)
-onBeforeUnmount(destroyPlayer)
+onMounted(() => {
+  void loadChannels()
+  document.addEventListener('fullscreenchange', syncFullscreen)
+})
+onBeforeUnmount(() => {
+  playGeneration += 1
+  document.removeEventListener('fullscreenchange', syncFullscreen)
+  destroyPlayer()
+})
 </script>
 
 <template>
   <div class="live">
     <PageHeader title="直播预览" desc="在浏览器里直接看，不用装 App。裸 TS 源会由服务端自动转封装成 HLS。">
       <template #extra>
-        <NInput v-model:value="keyword" placeholder="搜频道 / 分组" clearable style="width: 220px" />
+        <NInput v-model:value="keyword" placeholder="搜频道 / 分组" clearable aria-label="搜索频道或分组" style="width: 220px" />
       </template>
     </PageHeader>
 
@@ -253,23 +331,42 @@ onBeforeUnmount(destroyPlayer)
             {{ coverageWarning }}（服务端分页上限），其余频道请到「频道管理」里操作。
           </div>
 
-          <div v-for="[group, list] in grouped" :key="group" class="group">
-            <div class="group-title">
-              {{ group }}
-              <NTag size="small" :bordered="false">{{ list.length }}</NTag>
-            </div>
-            <button
-              v-for="ch in list"
-              :key="ch.id"
-              class="ch"
-              :class="{ active: playing?.id === ch.id }"
-              @click="play(ch)"
-            >
-              <img v-if="ch.logo" :src="ch.logo" alt="" />
-              <span class="name">{{ ch.name }}</span>
-              <span v-if="ch.stream_count > 1" class="badge">{{ ch.stream_count }}</span>
-            </button>
+          <div class="list-summary">
+            <span>{{ keyword.trim() ? `匹配 ${filtered.length} 个` : `共 ${filtered.length} 个频道` }}</span>
+            <span v-if="hiddenChannelCount > 0" class="shown">已显示 {{ displayed.length }}</span>
           </div>
+
+          <div v-if="filtered.length === 0" class="no-match">
+            <p>没有匹配「{{ keyword.trim() }}」的频道</p>
+            <button type="button" class="link-btn" @click="keyword = ''">清空搜索</button>
+          </div>
+
+          <template v-else>
+            <div v-for="[group, list] in grouped" :key="group" class="group">
+              <div class="group-title">
+                {{ group }}
+                <NTag size="small" :bordered="false">{{ list.length }}</NTag>
+              </div>
+              <button
+                v-for="ch in list"
+                :key="ch.id"
+                type="button"
+                class="ch"
+                :class="{ active: playing?.id === ch.id }"
+                :aria-current="playing?.id === ch.id ? 'true' : undefined"
+                :title="`${ch.group || '未分组'} · ${ch.name}`"
+                @click="play(ch)"
+              >
+                <img v-if="ch.logo" :src="ch.logo" alt="" loading="lazy" />
+                <span class="name">{{ ch.name }}</span>
+                <span v-if="ch.stream_count > 1" class="badge" title="可用线路数">{{ ch.stream_count }}</span>
+              </button>
+            </div>
+
+            <button v-if="hiddenChannelCount > 0" type="button" class="more-ch" @click="showMoreChannels">
+              显示更多（还有 {{ hiddenChannelCount }} 个）
+            </button>
+          </template>
         </StateBlock>
       </aside>
 
@@ -282,6 +379,7 @@ onBeforeUnmount(destroyPlayer)
             muted
             @waiting="buffering = true"
             @playing="buffering = false"
+            @canplay="buffering = false"
             @click="toggleMute"
           />
 
@@ -292,7 +390,7 @@ onBeforeUnmount(destroyPlayer)
             <div class="ph-desc">左边点任意频道即可播放</div>
           </div>
 
-          <div v-if="playError" class="overlay err">{{ playError }}</div>
+          <div v-if="playError" class="overlay err" role="alert">{{ playError }}</div>
 
           <div v-if="buffering && playing && !playError" class="overlay">
             <NSpin size="large" />
@@ -303,10 +401,38 @@ onBeforeUnmount(destroyPlayer)
             <span class="live-dot" />
             <span class="cname">{{ playing.name }}</span>
             <span class="grow" />
-            <button class="ctl" :title="muted ? '取消静音' : '静音'" @click="toggleMute">
-              {{ muted ? '🔇' : '🔊' }}
+            <button
+              type="button"
+              class="ctl"
+              :title="muted ? '取消静音' : '静音'"
+              :aria-label="muted ? '取消静音' : '静音'"
+              :aria-pressed="muted"
+              @click="toggleMute"
+            >
+              <svg v-if="muted" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" />
+                <path d="M16.5 9.5l4 4m0-4l-4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+              </svg>
+              <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" />
+                <path d="M16 8.5a5 5 0 010 7M18.5 6a8.5 8.5 0 010 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none" />
+              </svg>
             </button>
-            <button class="ctl" title="全屏" @click="toggleFullscreen">⛶</button>
+            <button
+              type="button"
+              class="ctl"
+              :title="fullscreen ? '退出全屏' : '全屏'"
+              :aria-label="fullscreen ? '退出全屏' : '全屏'"
+              :aria-pressed="fullscreen"
+              @click="toggleFullscreen"
+            >
+              <svg v-if="fullscreen" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none" />
+              </svg>
+              <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none" />
+              </svg>
+            </button>
           </div>
         </div>
 
@@ -329,6 +455,54 @@ onBeforeUnmount(destroyPlayer)
   background: rgba(250, 173, 20, 0.12);
   color: #d48806;
   font-size: 12px;
+}
+.list-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 2px 8px 6px;
+  font-size: 11.5px;
+  color: #6b7681;
+}
+.list-summary .shown {
+  color: #4f9a8f;
+}
+.no-match {
+  padding: 24px 8px;
+  text-align: center;
+  font-size: 12.5px;
+  color: #8b949e;
+}
+.no-match p {
+  margin: 0 0 8px;
+}
+.link-btn {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #2dd4bf;
+  font: inherit;
+  cursor: pointer;
+}
+.link-btn:hover {
+  background: #2dd4bf18;
+}
+.more-ch {
+  width: 100%;
+  margin-top: 8px;
+  padding: 7px 8px;
+  border: 1px dashed #2a3440;
+  border-radius: 7px;
+  background: transparent;
+  color: #8b949e;
+  font-size: 12px;
+  cursor: pointer;
+}
+.more-ch:hover {
+  color: #c9d1d9;
+  border-color: #3b4856;
+  background: #1c232c;
 }
 .live {
   display: flex;
@@ -379,6 +553,13 @@ onBeforeUnmount(destroyPlayer)
 }
 .ch:hover {
   background: #1c232c;
+}
+.ch:focus-visible,
+.more-ch:focus-visible,
+.link-btn:focus-visible,
+.ctl:focus-visible {
+  outline: 2px solid #35c7e6;
+  outline-offset: 2px;
 }
 .ch.active {
   background: #2dd4bf22;
@@ -481,8 +662,15 @@ onBeforeUnmount(destroyPlayer)
   opacity: 0;
   transition: opacity 0.18s;
 }
-.stage:hover .controls {
+.stage:hover .controls,
+.stage:focus-within .controls,
+.controls:focus-within {
   opacity: 1;
+}
+@media (hover: none) {
+  .controls {
+    opacity: 1;
+  }
 }
 .live-dot {
   width: 7px;
@@ -500,6 +688,9 @@ onBeforeUnmount(destroyPlayer)
   white-space: nowrap;
 }
 .ctl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 0;
   background: #ffffff14;
   color: #e6edf3;
@@ -507,8 +698,12 @@ onBeforeUnmount(destroyPlayer)
   height: 30px;
   border-radius: 7px;
   cursor: pointer;
-  font-size: 14px;
-  line-height: 1;
+  padding: 0;
+}
+.ctl svg {
+  width: 17px;
+  height: 17px;
+  display: block;
 }
 .ctl:hover {
   background: #ffffff26;

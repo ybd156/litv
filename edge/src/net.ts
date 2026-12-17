@@ -7,15 +7,17 @@
 // （server/internal/fetch/fetch.go），边缘这边要对齐。
 //
 // 能力边界（must be honest）：
-//   - Workers 里拿不到 DNS 解析结果，**域名解析到内网**这条拦不住。
+//   - Workers 里拿不到 DNS 解析结果，**域名解析到内网**这条在这里拦不住；
 //     真正的兜底是 Cloudflare 边缘到私网本来就不通（README 也写明内网源在
-//     边缘模式下必然拉不到）。所以这里只能挡住字面量地址与明显的内网域后缀。
+//     边缘模式下必然拉不到）。CI / Node 侧由 scripts/safe-fetch.mjs 在连接前
+//     解析全部 A/AAAA、拒绝非公网地址，并把已校验地址钉进 socket lookup。
+//   - 这里挡住字面量地址（含 IPv4-mapped IPv6）与明显的内网域后缀。
 //   - 跳转必须逐跳校验：`redirect: "follow"` 会由运行时自己跳，
 //     等于把刚校验过的地址又绕过去了。
 const BLOCKED = "目标地址是本机或内网地址，边缘模式不允许访问";
 
-/** 只做字面量判断，不做 DNS 解析 */
-function isPrivateHost(host: string): boolean {
+/** 只做字面量判断，不做 DNS 解析（CI 侧的解析校验见 scripts/safe-fetch.mjs） */
+export function isPrivateHost(host: string): boolean {
   const h = host.toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
 
   if (h === "" || h === "localhost" || h.endsWith(".localhost")) return true;
@@ -32,16 +34,35 @@ function isPrivateHost(host: string): boolean {
     if (a === 127) return true; // 环回
     if (a === 169 && b === 254) return true; // 链路本地（云元数据在这）
     if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12
-    if (a === 192 && b === 168) return true; // 192.168/16
-    if (a === 100 && b >= 64 && b <= 127) return true; // 运营商级 NAT
-    if (a >= 224) return true; // 组播 / 保留
-    return false;
+  if (a === 192 && b === 168) return true; // 192.168/16
+  if (a === 100 && b >= 64 && b <= 127) return true; // 运营商级 NAT
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18/15 基准测试
+  if (a >= 224) return true; // 组播 / 保留
+  return false;
+  }
+
+  // IPv4-mapped IPv6：URL 解析后可能被规范化成 `::ffff:7f00:1` 或保留
+  // `::ffff:127.0.0.1`。两种写法都要还原出内嵌 IPv4 再按同一规则判断。
+  const mapped = /^::ffff:(.+)$/.exec(h);
+  if (mapped) {
+    const tail = mapped[1];
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(tail)) return isPrivateHost(tail);
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (hex) {
+      const hi = parseInt(hex[1], 16);
+      const lo = parseInt(hex[2], 16);
+      const dotted = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+      return isPrivateHost(dotted);
+    }
+    return true;
   }
 
   // IPv6 字面量：环回、链路本地 fe80::/10、唯一本地 fc00::/7
   if (h === "::1" || h === "::") return true;
   if (/^fe[89ab][0-9a-f]:/.test(h)) return true;
   if (/^f[cd][0-9a-f]{2}:/.test(h)) return true;
+  // IPv4-compatible（::a.b.c.d）与非公网特殊段
+  if (/^::[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,2}$/.test(h)) return true;
 
   return false;
 }

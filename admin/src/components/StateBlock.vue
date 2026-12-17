@@ -18,6 +18,8 @@ withDefaults(
   defineProps<{
     loading?: boolean
     error?: string
+    /** 后台刷新失败但旧数据仍保留时的非阻塞提示 */
+    staleError?: string
     empty?: boolean
     emptyTitle?: string
     emptyHint?: string
@@ -32,6 +34,7 @@ withDefaults(
   {
     loading: false,
     error: '',
+    staleError: '',
     empty: false,
     emptyTitle: '这里还是空的',
     emptyHint: '',
@@ -76,7 +79,13 @@ defineEmits<{ (e: 'retry'): void }>()
       </slot>
     </div>
 
-    <slot v-else />
+    <template v-else>
+      <p v-if="staleError" class="stale-note" role="status">
+        <Icon name="warning" :size="14" />
+        <span>刷新失败，下面显示的是上次数据：{{ staleError }}</span>
+      </p>
+      <slot />
+    </template>
   </div>
 </template>
 
@@ -140,5 +149,18 @@ defineEmits<{ (e: 'retry'): void }>()
 /* 「下一步」那句用一点对比度，和错误原因区分开 */
 .hint.next {
   color: #a9b8c3;
+}
+.stale-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #d8a856;
+  background: rgba(224, 169, 74, 0.09);
+  border: 1px solid rgba(224, 169, 74, 0.24);
 }
 </style>

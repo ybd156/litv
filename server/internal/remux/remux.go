@@ -9,16 +9,13 @@
 // 实现方式：每个频道按需拉起一个 ffmpeg 子进程写 HLS 切片，
 // 空闲一段时间后自动回收。
 //
-// # 出站地址策略（safedial）管不到这里
+// # 出站地址策略（safedial）
 //
-// 上游 URL 是直接交给 ffmpeg 的，由它自己建连、自己跟随重定向，
-// 我们既没有 DialContext 也没有 Control 可以挂钩。
-// 所以转封装这条路径**不经过** safedial 的判段；能拦住"打 NAS 自己"
-// 与云元数据端点的只有其它入口（播放代理 /seg、fetch、probe、logo）。
-//
-// 真要收口，得给 ffmpeg 传 `-protocol_whitelist` / 走本地代理转发，
-// 那属于播放链路的行为变更（会影响 4K 高码率源的 CPU 与延迟），
-// 需要和播放域一起评估，本轮刻意不动。
+// 上游 URL 交给 ffmpeg 后，DNS 解析与 302 跟随都由 ffmpeg 自己完成，
+// 服务端没有 DialContext 可挂钩。这里让 ffmpeg 的输入强制走本机受限 HTTP
+// 代理（internal/ffproxy）：每个普通请求、CONNECT 隧道以及重定向的每一跳，
+// 都在代理里按解析后的 IP 走 safedial 判段；同时用 -protocol_whitelist
+// 把输入协议限制为 http/https（rtsp/udp/file 等不从 ffmpeg 直连）。
 package remux
 
 import (
@@ -39,6 +36,8 @@ import (
 
 	"github.com/litv/litv/server/internal/fetch"
 	"github.com/litv/litv/server/internal/ffmpeg"
+	"github.com/litv/litv/server/internal/ffproxy"
+	"github.com/litv/litv/server/internal/safedial"
 )
 
 // Options 转封装参数。
@@ -63,6 +62,9 @@ type Options struct {
 	PlaylistSize int
 	// IdleTimeout 无请求多久后杀掉 ffmpeg，默认 60 秒。
 	IdleTimeout time.Duration
+	// DialPolicy 是 ffmpeg 出站代理使用的地址策略；零值即 safedial.DefaultPolicy()。
+	// 仅测试注入用，生产不要放宽。
+	DialPolicy safedial.Policy
 }
 
 // Job 是一个频道正在跑的转封装任务。
@@ -84,6 +86,10 @@ type Job struct {
 
 	// started 是任务启动时刻，看门狗用它区分「刚启动」与「真的卡住了」。
 	started time.Time
+
+	// done 在 ffmpeg 进程真正退出（cmd.Wait 返回）后关闭。
+	// cleanup / 重建 / 停止都等它，避免旧进程还在写目录时新任务清掉文件。
+	done chan struct{}
 }
 
 // WindowSeconds 返回播放列表覆盖的时间窗口（秒）= SegmentSeconds × PlaylistSize。
@@ -102,6 +108,10 @@ type Manager struct {
 
 	mu   sync.Mutex
 	jobs map[int64]*Job
+
+	proxyOnce sync.Once
+	proxy     *ffproxy.Server
+	proxyErr  error
 }
 
 // NewManager 创建。
@@ -116,6 +126,21 @@ func NewManager(opt Options) *Manager {
 		opt.IdleTimeout = 60 * time.Second
 	}
 	return &Manager{opt: opt, jobs: make(map[int64]*Job)}
+}
+
+// ensureProxy 惰性启动本地受限代理。启动失败时 fail closed：不能把上游
+// 直接交给 ffmpeg 直连。
+func (m *Manager) ensureProxy() (*ffproxy.Server, error) {
+	m.proxyOnce.Do(func() {
+		m.proxy, m.proxyErr = ffproxy.Start(ffproxy.Options{Policy: m.opt.DialPolicy})
+	})
+	if m.proxy == nil {
+		if m.proxyErr == nil {
+			return nil, fmt.Errorf("出站代理未启动")
+		}
+		return nil, m.proxyErr
+	}
+	return m.proxy, nil
 }
 
 // Available 判断 ffmpeg 是否可用。
@@ -299,11 +324,12 @@ func (m *Manager) Stop(channelID int64) {
 	j, ok := m.jobs[channelID]
 	if ok {
 		delete(m.jobs, channelID)
+		j.kill()
+		// 持 m.mu 等旧进程真正退出：并发 ensure 会被这把锁挡住，
+		// 不会在旧 ffmpeg 还在写目录时清理并重建。
+		waitJobDone(j, 3*time.Second)
 	}
 	m.mu.Unlock()
-	if ok {
-		j.kill()
-	}
 }
 
 // Close 停掉全部。
@@ -317,6 +343,9 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 	for _, j := range jobs {
 		j.kill()
+	}
+	if m.proxy != nil {
+		m.proxy.Close()
 	}
 }
 
@@ -334,7 +363,7 @@ func (m *Manager) Stats() []map[string]any {
 
 			// 诊断「换线没反应 / 画面黑掉」：正在拉哪条上游、
 			// 播放列表已经多久没更新（-1 = 还没写出来）。
-			"upstream":       j.upstream,
+			"upstream":       fetch.RedactURL(j.upstream),
 			"playlist_age_s": playlistIdleSeconds(filepath.Join(j.dir, "index.m3u8")),
 		})
 		j.mu.Unlock()
@@ -399,6 +428,7 @@ func (m *Manager) ensure(channelID int64, upstream string, headers map[string]st
 			// 进程已经退出（上游断开、编码不支持……），旧任务没有价值了，
 			// 清掉后重建一个。
 			delete(m.jobs, channelID)
+			waitJobDone(j, 2*time.Second)
 		case j.fingerprint == fp:
 			return j, nil
 		default:
@@ -409,7 +439,16 @@ func (m *Manager) ensure(channelID int64, upstream string, headers map[string]st
 				"old_fp", shortFP(j.fingerprint), "new_fp", shortFP(fp))
 			delete(m.jobs, channelID)
 			j.kill()
+			// 必须等旧进程真正退出后再清目录/起新进程：
+			// 否则旧 ffmpeg 的残余写入与这里的 cleanDir 会竞争，
+			// 甚至删掉新进程刚生成的切片。
+			waitJobDone(j, 3*time.Second)
 		}
+	}
+
+	proxy, perr := m.ensureProxy()
+	if perr != nil {
+		return nil, fmt.Errorf("启动出站代理失败: %w", perr)
 	}
 
 	dir := filepath.Join(m.opt.Dir, fmt.Sprintf("ch%d", channelID))
@@ -420,28 +459,10 @@ func (m *Manager) ensure(channelID int64, upstream string, headers map[string]st
 	cleanDir(dir)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	args := []string{
-		"-hide_banner", "-loglevel", "warning",
-		"-fflags", "nobuffer",
-		"-flags", "low_delay",
-	}
-	// R09：ffmpeg 的 -headers 必须写在 -i 之前，否则对输入不生效。
-	// 值里不能有 CRLF：那是请求头注入。
-	if h := buildFFmpegHeaders(headers); h != "" {
-		args = append(args, "-headers", h)
-	}
-	args = append(args,
-		"-i", upstream,
-		"-c", "copy", // 关键：只转封装不转码
-		"-f", "hls",
-		"-hls_time", fmt.Sprint(m.opt.SegmentSeconds),
-		"-hls_list_size", fmt.Sprint(m.opt.PlaylistSize),
-		"-hls_flags", "delete_segments+omit_endlist+independent_segments",
-		"-hls_segment_filename", filepath.Join(dir, "seg%05d.ts"),
-		filepath.Join(dir, "index.m3u8"),
-	)
+	args := m.ffmpegArgs(dir, upstream, headers, proxy.URL())
 	cmd := exec.CommandContext(ctx, resolveFFmpeg(m.opt.FFmpeg), args...)
 	cmd.Dir = dir
+	cmd.Env = proxy.ProxyEnv(os.Environ())
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return nil, fmt.Errorf("启动 ffmpeg 失败: %w", err)
@@ -453,6 +474,7 @@ func (m *Manager) ensure(channelID int64, upstream string, headers map[string]st
 		cmd:       cmd,
 		cancel:    cancel,
 		lastUsed:  time.Now(),
+		done:      make(chan struct{}),
 	}
 	j.upstream = upstream
 	j.fingerprint = fp
@@ -465,6 +487,7 @@ func (m *Manager) ensure(channelID int64, upstream string, headers map[string]st
 		j.mu.Lock()
 		j.exited = true
 		j.mu.Unlock()
+		close(j.done)
 		if err != nil {
 			slog.Warn("转封装进程退出", "channel", channelID, "err", err)
 		} else {
@@ -476,6 +499,37 @@ func (m *Manager) ensure(channelID int64, upstream string, headers map[string]st
 	go m.reaper(channelID, j)
 	slog.Info("转封装已启动", "channel", channelID, "dir", dir)
 	return j, nil
+}
+
+// ffmpegArgs 拼转封装参数。proxyURL 非空时强制输入走本地受限代理，
+// 并限制协议白名单；-http_proxy / -protocol_whitelist / -headers 都必须在 -i 之前。
+func (m *Manager) ffmpegArgs(dir, upstream string, headers map[string]string, proxyURL string) []string {
+	args := []string{
+		"-hide_banner", "-loglevel", "warning",
+		"-fflags", "nobuffer",
+		"-flags", "low_delay",
+	}
+	if proxyURL != "" {
+		args = append(args,
+			"-http_proxy", proxyURL,
+			"-protocol_whitelist", "http,https,tcp,tls,crypto",
+		)
+	}
+	// R09：ffmpeg 的 -headers 必须写在 -i 之前，否则对输入不生效。
+	// 值里不能有 CRLF：那是请求头注入。
+	if h := buildFFmpegHeaders(headers); h != "" {
+		args = append(args, "-headers", h)
+	}
+	return append(args,
+		"-i", upstream,
+		"-c", "copy", // 关键：只转封装不转码
+		"-f", "hls",
+		"-hls_time", fmt.Sprint(m.opt.SegmentSeconds),
+		"-hls_list_size", fmt.Sprint(m.opt.PlaylistSize),
+		"-hls_flags", "delete_segments+omit_endlist+independent_segments",
+		"-hls_segment_filename", filepath.Join(dir, "seg%05d.ts"),
+		filepath.Join(dir, "index.m3u8"),
+	)
 }
 
 // maxPlaylistIdle 返回「播放列表多久不更新就算死」。
@@ -538,26 +592,41 @@ func (m *Manager) reaper(channelID int64, j *Job) {
 	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
 	for range t.C {
-		j.mu.Lock()
-		idle := time.Since(j.lastUsed)
-		exited := j.exited
-		j.mu.Unlock()
-
-		if exited {
-			return
-		}
-		if idle > m.opt.IdleTimeout {
-			slog.Info("转封装空闲回收", "channel", channelID, "idle_s", int(idle.Seconds()))
-			m.mu.Lock()
-			if cur, ok := m.jobs[channelID]; ok && cur == j {
-				delete(m.jobs, channelID)
-			}
-			m.mu.Unlock()
-			j.kill()
-			cleanDir(j.dir)
+		if m.reapIfIdle(channelID, j) {
 			return
 		}
 	}
+}
+
+// reapIfIdle 检查一次任务是否已退出或空闲超时；返回 true 表示回收协程应退出。
+func (m *Manager) reapIfIdle(channelID int64, j *Job) bool {
+	j.mu.Lock()
+	idle := time.Since(j.lastUsed)
+	exited := j.exited
+	j.mu.Unlock()
+
+	if exited {
+		return true
+	}
+	if idle <= m.opt.IdleTimeout {
+		return false
+	}
+	slog.Info("转封装空闲回收", "channel", channelID, "idle_s", int(idle.Seconds()))
+	m.mu.Lock()
+	if cur, ok := m.jobs[channelID]; ok && cur == j {
+		delete(m.jobs, channelID)
+	}
+	m.mu.Unlock()
+	j.kill()
+	waitJobDone(j, 3*time.Second)
+	// 清理必须与 ensure 互斥：拿 m.mu 后确认该频道没有新任务，
+	// 才删除旧任务目录里的切片，否则会误删新任务刚写的文件。
+	m.mu.Lock()
+	if _, hasNew := m.jobs[channelID]; !hasNew {
+		cleanDir(j.dir)
+	}
+	m.mu.Unlock()
+	return true
 }
 
 func (j *Job) touch() {
@@ -575,10 +644,23 @@ func (j *Job) isExited() bool {
 }
 
 func (j *Job) kill() {
-	j.cancel()
-	j.mu.Lock()
-	j.exited = true
-	j.mu.Unlock()
+	if j.cancel != nil {
+		j.cancel()
+	}
+	// 不在这里提前置 exited：那会让 ensure/reaper 误以为进程已经退出，
+	// 在 cmd.Wait 返回前就清理目录。exited 只由 Wait 收尾协程写。
+}
+
+// waitJobDone 等 ffmpeg 进程真正退出（或超时）。done 为 nil 时直接返回
+// （测试里手工构造的 Job 没有进程）。
+func waitJobDone(j *Job, timeout time.Duration) {
+	if j == nil || j.done == nil {
+		return
+	}
+	select {
+	case <-j.done:
+	case <-time.After(timeout):
+	}
 }
 
 func cleanDir(dir string) {

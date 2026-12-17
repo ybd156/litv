@@ -27,6 +27,6 @@ export function getLogs(params: {
   level?: string
   q?: string
   limit?: number
-}): Promise<LogsResult> {
-  return http.get<LogsResult>('logs', params, { silent: true })
+}, opts?: { signal?: AbortSignal }): Promise<LogsResult> {
+  return http.get<LogsResult>('logs', params, { silent: true, signal: opts?.signal })
 }

@@ -100,6 +100,16 @@ iOS 是 SwiftUI。
 > 上面三张图是在 Android 模拟器上跑当前构建实拍的，验证过程见
 > [Android 模拟器验证](docs/design/03-Android模拟器验证.md)。iOS 端截图暂缺。
 
+## 下载
+
+安装包统一发布在 [GitHub Releases](https://github.com/ybd156/litv/releases/latest)：
+
+- Android：`LITV-<版本>-arm64.apk`（绝大多数设备）、`LITV-<版本>-armv7.apk`（老盒子 / 32 位）
+- 飞牛 fnOS：`litv_x86_<版本>.fpk`、`litv_arm_<版本>.fpk`
+- iOS：`LITV-<版本>-unsigned.ipa`（未签名，需自行签名）
+
+README 不再维护会过期的直链与版本号下载表，文件名与校验值以对应 Release 页为准。
+
 ## 安装
 
 ### Docker / 1Panel（推荐，公网可直接用）
@@ -109,8 +119,16 @@ iOS 是 SwiftUI。
 自己设一个管理密码**——没有默认口令。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/install.sh | bash
+# 先落盘并校验脚本，再执行（校验值来自同仓库 scripts/SHA256SUMS；也可把分支/标签钉成某个发布 tag）
+curl -fsSL -o /tmp/litv-install.sh https://raw.githubusercontent.com/ybd156/litv/main/scripts/install.sh
+curl -fsSL -o /tmp/litv-install.sh.sha256 https://raw.githubusercontent.com/ybd156/litv/main/scripts/SHA256SUMS
+( cd /tmp && grep ' scripts/install.sh$' litv-install.sh.sha256 | sed 's#scripts/install.sh#litv-install.sh#' | sha256sum -c - ) \
+  && bash /tmp/litv-install.sh --yes
 ```
+
+非交互环境（无 tty）必须显式带 `--yes`；安装脚本从固定的发布 tag 拉取 `litv` 管理命令，
+并用 `scripts/SHA256SUMS` 校验（可用 `LITV_CLI_TAG` 覆盖标签、`LITV_CLI_SHA256` 覆盖校验值）。
+安装失败时脚本会回滚到原 compose 配置。
 
 装完接客户端：客户端里填 `http://<服务器IP>:28027`，会拿到一个**绑定码**，
 到管理台「设备」页批准即可。同一台设备重装 / 清数据不用重新批准——
@@ -119,8 +137,13 @@ curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/install.sh
 卸载（连数据一起删；只想卸程序保留数据就去掉 `--purge`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/uninstall.sh | bash -s -- --purge
+curl -fsSL -o /tmp/litv-uninstall.sh https://raw.githubusercontent.com/ybd156/litv/main/scripts/uninstall.sh
+( cd /tmp && grep ' scripts/uninstall.sh$' litv-install.sh.sha256 | sed 's#scripts/uninstall.sh#litv-uninstall.sh#' | sha256sum -c - ) \
+  && bash /tmp/litv-uninstall.sh --purge --yes
 ```
+
+卸载脚本只接受规范化后位于白名单安装目录（如 `/opt/litv`、`/srv/litv`、`~/.litv`、`~/litv`）且非符号链接的目标；
+无 tty 时必须显式 `--yes`，否则默认中止。
 
 装完顺手记两个命令：`litv status` 看版本与健康、`litv upgrade` 升到最新。
 

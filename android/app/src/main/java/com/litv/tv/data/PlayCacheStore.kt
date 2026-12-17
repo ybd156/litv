@@ -1,8 +1,6 @@
 package com.litv.tv.data
 
 import android.content.Context
-import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
 
 /**
  * 播放地址缓存（多频道）。
@@ -21,14 +19,17 @@ object PlayCacheStore {
 
     private const val MAX_ENTRIES = 24
 
-    private val gson = Gson()
-    private val listType = object : TypeToken<MutableList<PlayCache>>() {}.type
+    // 内存缓存：签名 URL 属于凭据（未过期前可直接播放），不再写入 SharedPreferences。
+    private val entries = ArrayList<PlayCache>()
 
-    private fun read(prefs: Prefs): MutableList<PlayCache> = try {
-        val raw = prefs.playCache
-        if (raw.isBlank()) mutableListOf() else gson.fromJson(raw, listType) ?: mutableListOf()
-    } catch (t: Throwable) {
-        mutableListOf()
+    private fun purgeLegacy(prefs: Prefs) {
+        // 旧版本把签名 URL 明文写在 prefs；读到/清空时顺手抹掉。
+        if (prefs.playCache.isNotEmpty()) runCatching { prefs.playCache = "" }
+    }
+
+    private fun read(prefs: Prefs): MutableList<PlayCache> {
+        purgeLegacy(prefs)
+        return entries
     }
 
     /**
@@ -39,6 +40,7 @@ object PlayCacheStore {
      *
      * @param nowSec 当前 Unix 秒
      */
+    @Synchronized
     fun get(prefs: Prefs, channelId: Long, identity: String, nowSec: Long): PlayCache? {
         val c = read(prefs).firstOrNull {
             it.channelId == channelId && it.identity == identity
@@ -57,6 +59,7 @@ object PlayCacheStore {
     }
 
     /** 存一条（同频道覆盖），并淘汰最旧的。 */
+    @Synchronized
     fun put(prefs: Prefs, cache: PlayCache) {
         if (cache.channelId <= 0 || cache.url.isBlank()) return
         val list = read(prefs)
@@ -66,11 +69,13 @@ object PlayCacheStore {
         while (list.size > MAX_ENTRIES) {
             list.removeAt(list.size - 1)
         }
-        runCatching { prefs.playCache = gson.toJson(list, listType) }
+        purgeLegacy(prefs)
     }
 
     /** 清空（解绑 / 换服务器时调用）。 */
+    @Synchronized
     fun clear(prefs: Prefs) {
+        entries.clear()
         prefs.playCache = ""
         // 推进代际：解绑/换服务器之后，之前算出来的 identity 全部失效，
         // 旧请求就算晚回来也命中不了新缓存。

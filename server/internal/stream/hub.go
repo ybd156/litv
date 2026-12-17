@@ -13,11 +13,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/litv/litv/server/internal/fetch"
+	"github.com/litv/litv/server/internal/headerfilter"
 )
 
 // ErrTooManyStreams 并发流数超限。
@@ -214,8 +216,9 @@ type Upstream struct {
 	// teeOn 表示时移写协程已经拉起并占着全局名额。
 	teeOn atomic.Bool
 
-	// teeOnce 保证 teeDone 只关闭一次。
-	teeOnce sync.Once
+	// teeMu 串行化 startTee / stopTee（名额占用与关闭状态机）。
+	teeMu     sync.Mutex
+	teeClosed bool
 
 	// tee 是每频道的定长队列，满了丢块（见 tee.go）。
 	tee chan []byte
@@ -313,7 +316,7 @@ func (h *Hub) Stats() []map[string]any {
 		up.mu.RLock()
 		out = append(out, map[string]any{
 			"channel_id":  up.ChannelID,
-			"url":         up.URL,
+			"url":         fetch.RedactURL(up.URL),
 			"subscribers": len(up.subs),
 			"uptime_s":    int(time.Since(up.started).Seconds()),
 			"bytes_in":    up.bytesIn.Load(),
@@ -556,10 +559,20 @@ func (u *Upstream) run(ctx context.Context) {
 			return
 		}
 		if err != nil {
+			// last_error 会经 /admin 状态接口暴露，不能带凭据或签名 query。
+			errText := err.Error()
+			if se := fetch.SafeErr(err); se != nil {
+				errText = se.Error()
+			}
+			if u.URL != "" {
+				if red := fetch.RedactURL(u.URL); red != u.URL {
+					errText = strings.ReplaceAll(errText, u.URL, red)
+				}
+			}
 			u.mu.Lock()
-			u.lastErr = err.Error()
+			u.lastErr = errText
 			u.mu.Unlock()
-			slog.Warn("上游中断，准备重连", "channel", u.ChannelID, "err", err, "backoff", backoff)
+			slog.Warn("上游中断，准备重连", "channel", u.ChannelID, "err", errText, "backoff", backoff)
 		}
 		select {
 		case <-ctx.Done():
@@ -620,8 +633,13 @@ func (u *Upstream) readOnce(ctx context.Context) error {
 	req.Header.Set("Accept", "*/*")
 	// 直播流不要缓存
 	req.Header.Set("Cache-Control", "no-cache")
-	for k, v := range u.Headers {
-		req.Header.Set(k, v)
+	// 线路请求头来自导入源，属于不可信输入：直连上游同样必须清洗
+	// （Authorization/Cookie/X-Trim-*/X-Litv-*/逐跳头/CRLF 注入），
+	// 不能只依赖 handler 侧清洗。
+	if h := headerfilter.Sanitize(u.Headers); len(h) > 0 {
+		for k, v := range h {
+			req.Header.Set(k, v)
+		}
 	}
 
 	// client 在上游创建时建好并复用（见 Upstream.client 的注释）。

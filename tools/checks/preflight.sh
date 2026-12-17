@@ -57,6 +57,14 @@ else
       "$PY" -c "import yaml,sys; yaml.safe_load(open(sys.argv[1],encoding='utf-8'))" "$f" 2>&1 | tail -3
     fi
   done
+  # PyYAML 对重复键静默取最后一个值；GitHub Actions 会以 workflow file issue
+  # 直接拒绝整个工作流。必须单独检查重复键，否则就会出现「YAML 解析通过、
+  # CI 连 job 都起不来」的假绿灯。
+  if "$PY" tools/checks/check-yaml-duplicate-keys.py; then
+    ok "YAML 重复键检查通过"
+  else
+    bad "YAML 存在重复键（GitHub 会拒绝整个工作流）"
+  fi
 fi
 
 # ---------------------------------------------------------------- 2. bash -n

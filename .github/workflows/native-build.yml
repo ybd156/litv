@@ -37,10 +37,6 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
     strategy:
       fail-fast: false
       matrix:

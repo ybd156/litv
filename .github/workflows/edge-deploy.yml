@@ -58,8 +58,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-        with:
-          persist-credentials: false
 
       - uses: actions/setup-node@v7
         with:
@@ -119,8 +117,6 @@ jobs:
           echo "::warning::没有配置 ADMIN_PASSWORD——管理台将无法登录（绑定码不再能当管理台口令）。去 Settings → Secrets 加一个。"
 
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
         if: env.CONFIGURED == 'true'
         with:
           persist-credentials: false

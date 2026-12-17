@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, ref, watch } from 'vue'
+import { computed, h, onBeforeUnmount, ref, watch } from 'vue'
 import { NButton, NDataTable, NDrawer, NDrawerContent, NTag, type DataTableColumns } from 'naive-ui'
 import * as sourcesApi from '@/api/modules/sources'
 import type { PreviewItem, PreviewResult, Source } from '@/api/types'
@@ -14,8 +14,19 @@ const emit = defineEmits<{ (e: 'update:show', v: boolean): void }>()
 const loading = ref(false)
 const error = ref('')
 const result = ref<PreviewResult | null>(null)
+let loadGen = 0
+let ctrl: AbortController | null = null
+let disposed = false
 
 const items = computed(() => result.value?.items ?? [])
+// 同一源里可能有多条名称+地址都相同的线路；NDataTable 的 row-key 不传 index，
+// 这里按「序号 + 名称 + 地址」预先生成稳定唯一键，避免重复 key 导致行错位。
+const keyedItems = computed(() =>
+  items.value.map((row, index) => ({ ...row, __key: `${index}-${row.name ?? ''}-${row.url ?? ''}` })),
+)
+function previewRowKey(row: PreviewItem & { __key?: string }): string {
+  return row.__key ?? ''
+}
 
 /** 脏数据判定：没有地址、没有名称、地址不是协议开头 */
 function isDirty(row: PreviewItem): boolean {
@@ -90,24 +101,48 @@ const columns: DataTableColumns<PreviewItem> = [
 async function load(): Promise<void> {
   const s = props.source
   if (!s) return
+  const gen = ++loadGen
+  if (ctrl) ctrl.abort()
+  const myCtrl = new AbortController()
+  ctrl = myCtrl
   loading.value = true
   error.value = ''
   result.value = null
   try {
-    result.value = await sourcesApi.previewSource(s.id)
+    const r = await sourcesApi.previewSource(s.id, { signal: myCtrl.signal })
+    // 只接受最新一次请求的结果：快速切换源 / 重新拉取时旧响应不能覆盖新结果
+    if (disposed || gen !== loadGen) return
+    result.value = r
   } catch (e) {
+    if (myCtrl.signal.aborted || disposed || gen !== loadGen) return
     error.value = toErrorMessage(e)
   } finally {
-    loading.value = false
+    if (gen === loadGen) loading.value = false
+    if (ctrl === myCtrl) ctrl = null
   }
 }
 
 watch(
-  () => props.show,
-  (open) => {
-    if (open) void load()
+  [() => props.show, () => props.source?.id],
+  ([open]) => {
+    if (open && props.source) void load()
+    else {
+      // 关闭或源被清空：作废在途请求
+      loadGen += 1
+      if (ctrl) {
+        ctrl.abort()
+        ctrl = null
+      }
+      loading.value = false
+    }
   },
 )
+
+onBeforeUnmount(() => {
+  disposed = true
+  loadGen += 1
+  if (ctrl) ctrl.abort()
+})
 </script>
 
 <template>
@@ -151,8 +186,8 @@ watch(
         >
           <NDataTable
             :columns="columns"
-            :data="items"
-            :row-key="(row: PreviewItem) => `${row.name}-${row.url}`"
+            :data="keyedItems"
+            :row-key="previewRowKey"
             :max-height="520"
             :scroll-x="1000"
             size="small"

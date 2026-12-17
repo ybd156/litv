@@ -893,6 +893,11 @@ const ssrfCases = [
   ["http://192.168.1.1/x", true],
   ["http://172.16.5.5/x", true],
   ["http://[::1]/x", true],
+  ["http://[::ffff:127.0.0.1]/x", true],
+  ["http://[::ffff:169.254.169.254]/x", true],
+  ["http://[::ffff:10.0.0.5]/x", true],
+  ["http://[::ffff:7f00:1]/x", true],
+  ["http://[::ffff:8.8.8.8]/x", false],
   ["http://localhost/x", true],
   ["http://metadata.google.internal/x", true],
   ["ftp://example.com/x", true],
@@ -909,14 +914,6 @@ for (const [u, shouldBlock] of ssrfCases) {
   );
 }
 
-// ---------------------------------------------------------------- 汇总
-const failed = checks.filter(([, ok]) => !ok);
-for (const [name, ok, detail] of checks) {
-  console.log(`${ok ? "  ok  " : "  FAIL"} ${name}${!ok && detail ? "  -> " + detail : ""}`);
-}
-console.log(`\n${checks.length - failed.length}/${checks.length} 通过`);
-if (failed.length) process.exit(1);
-
 // 节目单路由。这条曾经整段漏掉：tvEpg() 写好了但没接进路由，
 // 客户端调 /api/v1/tv/epg/{id} 落到 2004「没有这个接口」，
 // 表现为电视上节目单永远是空的。
@@ -924,14 +921,17 @@ if (failed.length) process.exit(1);
   const epgDev = await call("GET", "/api/v1/tv/bootstrap", undefined, J, tokJ);
   check("剧集前置：设备 token 有效", epgDev.body?.code === 0);
 
-  // 给 channel 插一条当前时段节目
+  // tvEpg 按 xmltv_id 查节目（不按 channel_id），未关联 EPG 的频道直接返回 note。
+  // 所以先把频道关联到测试 EPG，再插一条当前时段节目；结束后恢复。
   const nowSec = Math.floor(Date.now() / 1000);
+  const EPG_ID = "test-epg";
+  db.prepare(`UPDATE channels SET epg_id = ? WHERE id = ?`).run(EPG_ID, tid);
   db.prepare(
     `INSERT INTO epg_programs (channel_id, xmltv_id, start_at, end_at, title)
-     VALUES (?, '', ?, ?, '测试节目')`,
-  ).run(tid, nowSec - 600, nowSec + 1800);
+     VALUES (?, ?, ?, ?, '测试节目')`,
+  ).run(tid, EPG_ID, nowSec - 600, nowSec + 1800);
 
-  const epgRes = await call("GET", `/api/v1/tv/epg/${tid}`, undefined, J, tokJ);
+  const epgRes = await call("GET", `/api/v1/tv/epg/${tid}?day=0`, undefined, J, tokJ);
   check("tv/epg 路由存在（不是 2004 没有这个接口）", epgRes.body?.code === 0, JSON.stringify(epgRes.body).slice(0, 120));
   check(
     "tv/epg 返回当天节目",
@@ -939,4 +939,15 @@ if (failed.length) process.exit(1);
     JSON.stringify(epgRes.body?.data?.programs?.length),
   );
   check("tv/epg 带日边界给客户端", typeof epgRes.body?.data?.day_start === "number");
+  db.prepare(`UPDATE channels SET epg_id = '' WHERE id = ?`).run(tid);
 }
+
+// ---------------------------------------------------------------- 汇总
+// 必须放在所有 check 之后：以前汇总与 process.exit 在 EPG 路由检查之前，
+// 那边失败永远不会影响退出码（恒绿）。
+const failed = checks.filter(([, ok]) => !ok);
+for (const [name, ok, detail] of checks) {
+  console.log(`${ok ? "  ok  " : "  FAIL"} ${name}${!ok && detail ? "  -> " + detail : ""}`);
+}
+console.log(`\n${checks.length - failed.length}/${checks.length} 通过`);
+if (failed.length) process.exit(1);

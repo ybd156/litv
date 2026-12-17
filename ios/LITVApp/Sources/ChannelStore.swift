@@ -22,11 +22,16 @@ final class ChannelStore {
     }
 
     private(set) var current: Parsed?
-    /// 最近一次解析失败的原因。以前失败只回调 nil，界面上完全看不出来
-    /// （表现是「列表有频道但点播报本地表未就绪」），排查只能靠猜。
-    private(set) var lastError: String?
+    /// 最近一次解析失败的原因（线程安全：读写都经过 lock）。
+    private var lastErrorValue: String?
+    var lastError: String? {
+        lock.lock(); defer { lock.unlock() }
+        return lastErrorValue
+    }
     private var loading = false
     private let lock = NSLock()
+    /// 加载中重入的 completion：等本次加载完成一起回调，避免拿到旧 current 或丢回调。
+    private var pendingCompletions: [(Parsed?) -> Void] = []
 
     func url(of channelId: Int64) -> String? {
         lock.lock(); defer { lock.unlock() }
@@ -61,9 +66,10 @@ final class ChannelStore {
     func load(session: Session, dlKey: String, done: @escaping (Parsed?) -> Void) {
         lock.lock()
         if loading {
-            let cur = current
+            // 重入：排队等本次加载结束后统一回调（不立即拿可能过期的 current）。
+            pendingCompletions.append(done)
             lock.unlock()
-            done(cur); return
+            return
         }
         loading = true
         lock.unlock()
@@ -74,25 +80,39 @@ final class ChannelStore {
             self.lock.lock()
             self.loading = false
             if let r = result { self.current = r }
+            let waiting = self.pendingCompletions
+            self.pendingCompletions.removeAll()
             self.lock.unlock()
-            if let r = result { NSLog("ChannelStore: 就绪 \(r.channels.count) 个 / 版本 \(r.version)") }
-            else { NSLog("ChannelStore: 失败，回落服务端频道") }
-            await MainActor.run { done(result) }
+            if let r = result {
+                LITVLog.info(LITVLog.channel, "就绪 \(r.channels.count) 个 / 版本 \(r.version)")
+            } else {
+                LITVLog.info(LITVLog.channel, "失败，回落服务端频道")
+            }
+            await MainActor.run {
+                done(result)
+                waiting.forEach { $0(result) }
+            }
         }
     }
 
     // MARK: - 内部
 
+    private func setError(_ message: String?) {
+        lock.lock()
+        lastErrorValue = message
+        lock.unlock()
+    }
+
     private func build(session: Session, dlKey: String) async -> Parsed? {
-        NSLog("ChannelStore: build 开始")
+        LITVLog.debug(LITVLog.channel, "build 开始")
         guard let env = try? await session.api.channelSrc() else {
-            lastError = "拉取源配置失败（/tv/channel-src 请求出错）"
-            NSLog("ChannelStore: 拉取 channel-src 失败")
+            setError("拉取源配置失败（/tv/channel-src 请求出错）")
+            LITVLog.info(LITVLog.channel, "拉取 channel-src 失败")
             return readCache()
         }
         guard let payload = decrypt(env: env, dlKey: dlKey) else {
-            lastError = "解密源配置失败"
-            NSLog("ChannelStore: 解密失败")
+            setError("解密源配置失败")
+            LITVLog.info(LITVLog.channel, "解密失败")
             return readCache()
         }
 
@@ -105,16 +125,17 @@ final class ChannelStore {
            let attrs = try? FileManager.default.attributesOfItem(atPath: cu.path),
            let mtime = attrs[.modificationDate] as? Date,
            Date().timeIntervalSince(mtime) < 4 * 3600 {
-            NSLog("ChannelStore: 命中缓存 v\(version) \(cached.channels.count) 个（\(Int(Date().timeIntervalSince(mtime)))s 前）")
+            LITVLog.debug(LITVLog.channel,
+                          "命中缓存 v\(version) \(cached.channels.count) 个（\(Int(Date().timeIntervalSince(mtime)))s 前）")
             return cached
         }
 
         guard let urls = payload["urls"] as? [[String: Any]] else {
-            lastError = "源配置里没有 urls 字段"
-            NSLog("ChannelStore: 没有 urls 字段")
+            setError("源配置里没有 urls 字段")
+            LITVLog.info(LITVLog.channel, "没有 urls 字段")
             return nil
         }
-        NSLog("ChannelStore: v\(version) 源数 \(urls.count)")
+        LITVLog.debug(LITVLog.channel, "v\(version) 源数 \(urls.count)")
         let policy = payload["policy"] as? [String: Any]
         let hiddenGroups = Set((policy?["groups_hidden"] as? [String]) ?? [])
         let hiddenChannels = Set((policy?["channels_hidden"] as? [String]) ?? [])
@@ -123,6 +144,7 @@ final class ChannelStore {
         var urlById: [Int64: String] = [:]
         var headersById: [Int64: [String: String]] = [:]
         var fetchFailed = 0
+        let transport = session.httpTransport
 
         for u in urls {
             guard let urlStr = u["url"] as? String else { continue }
@@ -130,26 +152,30 @@ final class ChannelStore {
             do {
                 let text = try await fetchText(urlStr,
                                                ua: u["ua"] as? String ?? "",
-                                               referer: u["referer"] as? String ?? "")
-                NSLog("ChannelStore: 源 #\(u["id"] ?? "?") 拉到 \(text.count) 字节，耗时 \(Int(Date().timeIntervalSince(t0) * 1000))ms")
+                                               referer: u["referer"] as? String ?? "",
+                                               transport: transport)
+                LITVLog.debug(LITVLog.channel,
+                              "源 #\(u["id"] ?? "?") 拉到 \(text.count) 字节，耗时 \(Int(Date().timeIntervalSince(t0) * 1000))ms")
                 Self.merge(text: text, into: &merged, urlById: &urlById, headersById: &headersById,
                            defaultUA: u["ua"] as? String ?? "",
                            defaultReferer: u["referer"] as? String ?? "")
             } catch {
                 fetchFailed += 1
-                NSLog("ChannelStore: 源 #\(u["id"] ?? "?") 拉取失败 \(error.localizedDescription)，耗时 \(Int(Date().timeIntervalSince(t0) * 1000))ms")
+                LITVLog.info(LITVLog.channel,
+                             "源 #\(u["id"] ?? "?") 拉取失败 \(error.localizedDescription)，耗时 \(Int(Date().timeIntervalSince(t0) * 1000))ms")
             }
         }
 
         let kept = merged.values.filter {
             !hiddenGroups.contains($0.group) && !hiddenChannels.contains($0.name)
         }
-        NSLog("ChannelStore: merge \(merged.count) 个，保留 \(kept.count) 个（屏蔽组 \(hiddenGroups.count) 条，拉源失败 \(fetchFailed)/\(urls.count)）")
+        LITVLog.info(LITVLog.channel,
+                     "merge \(merged.count) 个，保留 \(kept.count) 个（屏蔽组 \(hiddenGroups.count) 条，拉源失败 \(fetchFailed)/\(urls.count)）")
         if kept.isEmpty {
-            lastError = "解析后频道为空（拉源失败 \(fetchFailed)/\(urls.count)，或全被屏蔽规则滤掉）"
+            setError("解析后频道为空（拉源失败 \(fetchFailed)/\(urls.count)，或全被屏蔽规则滤掉）")
             return readCache()
         }
-        lastError = nil
+        setError(nil)
 
         let keepIds = Set(kept.map { $0.id })
         urlById = urlById.filter { keepIds.contains($0.key) }
@@ -176,24 +202,29 @@ final class ChannelStore {
             let plain = try AES.GCM.open(box, using: SymmetricKey(data: key))
             return try JSONSerialization.jsonObject(with: plain) as? [String: Any]
         } catch {
-            NSLog("ChannelStore: 解密失败 \(error.localizedDescription)")
+            LITVLog.error(LITVLog.channel, "解密失败 \(error.localizedDescription)")
             return nil
         }
     }
 
-    private func fetchText(_ url: String, ua: String, referer: String) async throws -> String {
+    private func fetchText(_ url: String, ua: String, referer: String,
+                           transport: URLSession) async throws -> String {
         guard let u = URL(string: url) else { throw URLError(.badURL) }
         var req = URLRequest(url: u)
-        // 40 秒：m3u 有 90+ KB，手机网络下 20 秒不一定够（实测有超时）。
-        req.timeoutInterval = 40
+        // 与 API 请求一致 15 秒超时（audit：按导入 transport 且 15s 超时）
+        req.timeoutInterval = 15
         // **必须强制回源**：源 m3u 的响应头是 `cache-control: max-age=86400`，
         // 但里面分片 URL 的 timestamp 签名只有几分钟有效。
         // 用默认策略会一直拿到 CDN 缓存里的过期列表 → 分片 0 字节 →「播一下卡一下」。
-        // 和 Android 的 `Cache-Control: no-cache` 是同一件事。
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        if !ua.isEmpty { req.setValue(ua, forHTTPHeaderField: "User-Agent") }
-        if !referer.isEmpty { req.setValue(referer, forHTTPHeaderField: "Referer") }
-        let (data, _) = try await URLSession.shared.data(for: req)
+        // 头值里的换行必须是合法 HTTP header（URLError 会抛出），提前过滤避免崩溃风险
+        if !ua.isEmpty && !ua.contains("\n") && !ua.contains("\r") {
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+        if !referer.isEmpty && !referer.contains("\n") && !referer.contains("\r") {
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        let (data, _) = try await transport.data(for: req)
         return String(data: data, encoding: .utf8) ?? ""
     }
 
@@ -237,11 +268,14 @@ final class ChannelStore {
     /// 都没有；算法号不变就会一直命中那份空表，升级了也看不到台。
     static let cacheAlgo = 4
 
-    static func merge(text: String, into merged: inout [String: Channel],
+    static func merge(text rawText: String, into merged: inout [String: Channel],
                       urlById: inout [Int64: String],
                       headersById: inout [Int64: [String: String]],
                       defaultUA: String = "",
                       defaultReferer: String = "") {
+        // 统一去掉 UTF-8 BOM：US/BOM 源在首行分组名/TXT 判定/M3U 首行上都会因此失配。
+        var text = rawText
+        while text.hasPrefix("\u{FEFF}") { text.removeFirst() }
         // ★ 先判格式，再分流。
         //
         // 以前这里只有 M3U 一条路：不是 `#EXTINF` 开头的地址行一律被
@@ -280,12 +314,13 @@ final class ChannelStore {
         return "unknown"
     }
 
-    static func mergeM3U(_ text: String, into merged: inout [String: Channel],
+    static func mergeM3U(_ rawText: String, into merged: inout [String: Channel],
                          urlById: inout [Int64: String],
                          headersById: inout [Int64: [String: String]],
                          defaultUA: String, defaultReferer: String) {
         var name = "", tvgId = "", logo = "", group = "", ua = "", referer = ""
         var pending = false
+        let text = rawText.hasPrefix("\u{FEFF}") ? String(rawText.dropFirst()) : rawText
 
         for raw in text.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -332,11 +367,12 @@ final class ChannelStore {
     /// 与 build.mjs 的 parseTXT 严格一致（不做 `$` 后缀剥离、不做额外过滤）——
     /// 服务端的 channels.name 就是那套规则算出来的，这里多改一处就会让
     /// 按名字下发的屏蔽/改名对不上。
-    static func mergeTXT(_ text: String, into merged: inout [String: Channel],
+    static func mergeTXT(_ rawText: String, into merged: inout [String: Channel],
                          urlById: inout [Int64: String],
                          headersById: inout [Int64: [String: String]],
                          defaultUA: String, defaultReferer: String) {
         var group = "未分组"
+        let text = rawText.hasPrefix("\u{FEFF}") ? String(rawText.dropFirst()) : rawText
         for raw in text.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") { continue }
@@ -352,6 +388,11 @@ final class ChannelStore {
             }
 
             let (name, url) = splitNameURL(line)
+            if name.isEmpty {
+                // 首行可能直接是分组名（无 #genre#）：如 `央视频道` 后跟频道行
+                if !line.contains(",") { group = line; continue }
+                continue
+            }
             if url.isEmpty || !looksLikeURL(url) { continue }
 
             putChannel(name: name, tvgId: "", logo: "", group: group,
@@ -471,7 +512,8 @@ final class ChannelStore {
         let root: [String: Any] = ["version": p.version, "algo": Self.cacheAlgo, "channels": arr]
         guard let url = cacheURL(),
               let data = try? JSONSerialization.data(withJSONObject: root) else { return }
-        try? data.write(to: url)
+        // 原子写避免半截缓存；完整文件保护，减少被离线读取的风险。
+        try? data.write(to: url, options: [.atomic, .completeFileProtection])
     }
 
     private func readCache() -> Parsed? {

@@ -28,7 +28,7 @@ on:
         required: false
         default: ""
       confirm_restate:
-        description: "留空 version 时，允许用仓库里的 DEFAULT_VERSION 重发（会覆盖同名线上 Release）"
+        description: "留空 version 时，允许用仓库里的 DEFAULT_VERSION 作为版本号（已发布的版本/Release 会被拒绝）"
         type: boolean
         required: false
         default: false
@@ -37,7 +37,13 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+# 同一时间只跑一个 Release：发布中途被新 run 取消会留下半成品 Release。
+# 不自动取消，后来的排队等待。
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
 
 env:
   # 只是「手动触发且没填输入」时的兜底，不是版本号的权威来源。
@@ -66,6 +72,8 @@ jobs:
       source: ${{ steps.resolve.outputs.source }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: 解析版本号（tag 取 tag；手动必须显式填；不允许静默兜底）
         id: resolve
@@ -136,6 +144,8 @@ jobs:
       V: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: 准备 JDK 17
         uses: actions/setup-java@v6
@@ -219,6 +229,8 @@ jobs:
       V: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@v7
         with:
@@ -231,14 +243,19 @@ jobs:
       - name: 构建管理台
         working-directory: admin
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npm run build
 
       - name: 下载 fnpack
         run: |
-          curl -fsSL -o /tmp/fnpack https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64
+          set -euo pipefail
+          FNPCK_VERSION="1.2.3"
+          FNPCK_SHA256="54b97fa7b70968c4d05c79840f5daeff508957d0bb2062fdb0376d00d9615c93"
+          curl -fsSL -o /tmp/fnpack "https://static2.fnnas.com/fnpack/fnpack-${FNPCK_VERSION}-linux-amd64"
+          printf '%s  %s\n' "${FNPCK_SHA256}" /tmp/fnpack | sha256sum -c -
           chmod +x /tmp/fnpack
           mkdir -p ~/.local/bin && cp /tmp/fnpack ~/.local/bin/fnpack
+          echo "FNPCK=/tmp/fnpack" >> "$GITHUB_ENV"
           ~/.local/bin/fnpack --help | head -3
 
       - name: 打 fpk（x86 + arm）
@@ -282,6 +299,8 @@ jobs:
       V: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: 安装工具
         run: brew install xcodegen
@@ -341,6 +360,9 @@ jobs:
   # ---------------------------------------------------------------- 发 Release
   release:
     needs: [version, android, fpk, ios]
+    permissions:
+      contents: write
+    timeout-minutes: 15
     # iOS 失败不该拖住安卓和飞牛包：
     #   - version / android / fpk 必须成功（没有它们发布没意义）
     #   - ios 只要"跑完了"就放行，成功就带上 ipa，失败就只发安卓和 fpk
@@ -356,6 +378,8 @@ jobs:
       V: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: 下载全部产物
         uses: actions/download-artifact@v8
@@ -418,15 +442,11 @@ jobs:
           fi
           echo "本次发布 tag：${TAG}"
 
-          # 只提示不拦截：§12 要求版本号只能往上加。
-          # 回退发版是有意的场景，所以这里给警告而不是失败。
-          LATEST="$(gh release list --limit 1 --exclude-drafts --json tagName \
-                    --jq '.[0].tagName // ""' 2>/dev/null || true)"
-          if [ -n "$LATEST" ]; then
-            echo "当前最新 Release：${LATEST}"
-            if [ "v${V}" = "$LATEST" ]; then
-              echo "::warning::${TAG} 已存在，本次会覆盖它（重跑同一版本）"
-            fi
+          # 已发布版本不可复用：同名 Release 已存在就失败，
+          # 要重发必须提升版本号（新 patch）并同步所有版本号位置。
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            echo "::error::Release ${TAG} 已发布，拒绝覆盖。请提升版本号后重新发版。"
+            exit 1
           fi
 
           # ---------- tag 必须绑定本次构建的提交 ----------
@@ -456,9 +476,9 @@ jobs:
               echo "::error::tag ${TAG} 已指向 ${TAG_REF_SHA}，与本次构建 ${RELEASE_SHA} 不一致。拒绝移动已发布的 tag。"
               exit 1
             fi
-            echo "tag ${TAG} 已存在且指向本次提交，按重跑处理（只重建 Release，不动 tag）"
-            # 只删 Release，**不删 tag**——删了下一步就会从默认分支重建它
-            gh release delete "$TAG" --yes 2>/dev/null || true
+            # tag 已存在说明该版本号已被占用；不复用已发布版本号。
+            echo "::error::tag ${TAG} 已存在（指向本次提交），版本号已被占用；请提升版本号后重新发版。"
+            exit 1
           else
             echo "tag ${TAG} 不存在，绑定本次提交创建"
             gh api --method POST "repos/${REPO_SLUG}/git/refs" \
@@ -500,28 +520,3 @@ jobs:
           # 与其它步骤一致：表达式只出现在 env，不进 run 的脚本文本。
           REPO: ${{ github.repository }}
         run: echo "https://github.com/${REPO}/releases/tag/v${V}"
-
-      - name: 同步 README 下载表
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # 为什么不靠 readme-downloads.yml 的 release:published 事件：
-          # 用 GITHUB_TOKEN 创建的 Release **不会再触发其它工作流**
-          # （GitHub 防止递归的规则），那个事件根本不会到达。
-          # 所以在这里直接同步，readme-downloads.yml 只留作手动触发。
-          git fetch --quiet origin main
-          git checkout --quiet main
-          git reset --quiet --hard origin/main
-
-          python3 tools/ops/update-downloads.py
-
-          if git diff --quiet README.md; then
-            echo "README 已是最新，跳过提交"
-            exit 0
-          fi
-
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md
-          git commit -m "docs: README 下载表同步到 v${V} [skip ci]"
-          git push origin HEAD:main

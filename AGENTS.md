@@ -360,7 +360,14 @@ cd packaging/fnos
 | `android/app/build.gradle.kts` | `versionCode`（+1）、`versionName` |
 | `ios/project.yml` | `CFBundleShortVersionString`、`CFBundleVersion`（+1） |
 | `.github/workflows/release.yml` | `DEFAULT_VERSION` |
+| `.github/workflows/docker-image.yml` | `DEFAULT_VERSION` |
+| `docker-compose.yml` | `build.args.VERSION` |
+| `docker-compose.image.yml` | 默认 `LITV_VERSION` |
 | `CHANGELOG.md` | `## [x.y.z]` |
+
+构建号基线 `tools/checks/build-numbers.json` 记录最近一次发版的 `version`、`versionCode`、
+`CFBundleVersion`；版本号前进时两个构建号都必须严格大于基线，同版本重跑必须一致。
+`python3 tools/checks/check-versions.py` 会同时核对版本一致性与构建号递增。
 
 客户端**不要**硬编码版本号，读 `Bundle.main` / `BuildConfig`。
 
@@ -374,27 +381,17 @@ cd packaging/fnos
 
 ## 12. 发版
 
-1. 同步 §11 的五个版本号位置
+1. 同步 §11 的全部版本号位置，并更新构建号与 `tools/checks/build-numbers.json` 基线
 2. 在 `CHANGELOG.md` 写这一版改了什么（面向用户，不写实现细节）
 3. 等 `Build Check` 变绿（不要用本地编译代替，见 §8）
 4. `git tag -a vX.Y.Z && git push origin main --tags`
 5. 等 `Release` 工作流出三端产物
 
-**README 的下载表不用手动改**——`readme-downloads.yml` 在 release published
-之后自动把「当前版本」和下载表同步成最新产物，并逐个校验链接可用。
+`readme-downloads.yml` 已移除；README 的版本与下载表随发版一起人工更新，
+并在 `Release` 后核对链接。
 
-它的边界：只替换 README 里这两对标记之间的内容，别处不碰。
-**不要手动编辑标记之间的文字**（下次会被覆盖）：
-
-```
-<!-- AUTO:VERSION:START -->  ...  <!-- AUTO:VERSION:END -->
-<!-- AUTO:DOWNLOAD:START --> ...  <!-- AUTO:DOWNLOAD:END -->
-```
-
-想手动核对：`GITHUB_TOKEN=xxx python3 tools/ops/update-downloads.py --check`
-（有不一致返回 1）。
-
-**注意**：release 工作流会先删掉同名 tag 再发布。所以
+**注意**：`Release` 在版本闸门里执行 `check-versions.py --check-tag`，
+远端已有同名 tag 会直接失败，不会再删除或覆盖已发布版本。所以
 **已发布的版本号不能复用**，只能往上加。
 
 ---

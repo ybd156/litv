@@ -38,9 +38,14 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        # 直播源大量是 http 明文，必须放开 ATS，否则 URLSession 直接拒绝
+        # ATS 收紧（audit P2-5）：
+        #   · NSAllowsLocalNetworking 只放开局域网/本地主机（IP 直连、.local）的 HTTP，
+        #     保留用户自有 LAN 服务端与 IPTV 源的能力；
+        #   · NSAllowsArbitraryLoadsForMedia 仅对 AVFoundation 媒体加载生效（大量 http 直播流）；
+        #   · 不再全局 NSAllowsArbitraryLoads，公网 API 默认必须 HTTPS。
+        # 界面在用户输入 http:// 地址时会明确提示明文风险（BindView）。
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
           NSAllowsArbitraryLoadsForMedia: true
         # 局域网发现服务端
         NSLocalNetworkUsageDescription: 用于发现局域网内的 LITV 服务端
@@ -64,6 +69,8 @@ targets:
       - path: LITVApp/Sources/Api.swift
       - path: LITVApp/Sources/Models.swift
       - path: LITVApp/Sources/KeychainStore.swift
+      # 统一日志（EpgStore/ChannelStore 使用）
+      - path: LITVApp/Sources/Logging.swift
       # Session 用到了 EpgStore（本地节目单），测试 target 只挑文件编译，
       # 这里必须一起列上，否则报 cannot find 'EpgStore' in scope
       - path: LITVApp/Sources/EpgStore.swift

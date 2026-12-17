@@ -4,6 +4,7 @@ import { NButton, NModal, NSpin } from 'naive-ui'
 import * as devicesApi from '@/api/modules/devices'
 import { toErrorMessage } from '@/api/errors'
 import { toast } from '@/utils/feedback'
+import { canWrite } from '@/session'
 import Icon from './Icon.vue'
 
 const props = defineProps<{ show: boolean }>()
@@ -14,6 +15,9 @@ const remaining = ref(0)
 const loading = ref(false)
 const errorText = ref('')
 let timer: number | undefined
+let requestGen = 0
+/** 绝对过期时间（毫秒）：后台标签页定时器被节流时，倒计时仍按真实时钟计算 */
+let expiresAt = 0
 
 const digits = computed(() => code.value.split(''))
 const expired = computed(() => remaining.value <= 0)
@@ -31,28 +35,43 @@ function stopTimer(): void {
 
 function startTimer(): void {
   stopTimer()
-  timer = window.setInterval(() => {
-    remaining.value -= 1
-    if (remaining.value <= 0) stopTimer()
-  }, 1000)
+  tick()
+  timer = window.setInterval(tick, 500)
+}
+
+function tick(): void {
+  remaining.value = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000))
+  if (remaining.value <= 0) stopTimer()
 }
 
 async function generate(): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，不能生成绑定码')
+    return
+  }
+  const gen = ++requestGen
   loading.value = true
   errorText.value = ''
+  stopTimer()
+  expiresAt = 0
   try {
     const res = await devicesApi.createBindCode()
+    // 弹窗已关闭或已发起新一轮生成：丢弃过期响应，不再启动倒计时
+    if (gen !== requestGen || !props.show) return
     code.value = String(res.code ?? '')
-    remaining.value = res.expires_in ?? 300
+    const ttl = Number(res.expires_in)
+    expiresAt = Date.now() + (Number.isFinite(ttl) && ttl > 0 ? ttl : 300) * 1000
     startTimer()
   } catch (e) {
+    if (gen !== requestGen || !props.show) return
     errorText.value = toErrorMessage(e)
   } finally {
-    loading.value = false
+    if (gen === requestGen) loading.value = false
   }
 }
 
 async function copy(): Promise<void> {
+  if (loading.value || !code.value) return
   try {
     await navigator.clipboard.writeText(code.value)
     toast.success('已复制')
@@ -67,9 +86,14 @@ watch(
     if (open) {
       code.value = ''
       remaining.value = 0
+      expiresAt = 0
+      errorText.value = ''
       void generate()
     } else {
+      // 关闭即作废所有在途生成请求
+      requestGen += 1
       stopTimer()
+      loading.value = false
     }
   },
 )
@@ -115,7 +139,7 @@ onBeforeUnmount(stopTimer)
 
     <template #footer>
       <div class="foot">
-        <NButton size="small" quaternary @click="copy">
+        <NButton size="small" quaternary :disabled="loading || !code || expired" @click="copy">
           <template #icon><Icon name="copy" :size="14" /></template>
           复制
         </NButton>

@@ -37,11 +37,19 @@ ACTION="${wizard_data_action:-keep}"
 # 规范化路径：解析软链接和 ..。
 # 拿不到规范化结果就返回非 0——调用方按"拒绝删除"处理，宁可少删。
 canonical_path() {
-    local p="$1"
+    local p="$1" out=""
     [ -n "${p}" ] || return 1
+    case "${p}" in *$'\n'*|*$'\r'*) return 1 ;; esac
     if command -v realpath >/dev/null 2>&1; then
-        realpath -m -- "${p}" 2>/dev/null && return 0
+        out=$(realpath -m -- "${p}" 2>/dev/null) && [ -n "${out}" ] && { printf '%s' "${out}"; return 0; }
     fi
+    if command -v readlink >/dev/null 2>&1; then
+        out=$(readlink -m -- "${p}" 2>/dev/null) && [ -n "${out}" ] && { printf '%s' "${out}"; return 0; }
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        out=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${p}" 2>/dev/null) && [ -n "${out}" ] && { printf '%s' "${out}"; return 0; }
+    fi
+    # 拿不到可信的规范化结果：返回失败，调用方按"拒绝删除"处理
     return 1
 }
 
@@ -51,14 +59,11 @@ canonical_path() {
 # 用户自选的媒体库可能在共享目录里（/vol1/media），那种必须另有标记。
 is_app_owned_root() {
     local p="$1"
-    case "${p}" in
-        /vol[0-9]*/@appdata/litv*) return 0 ;;
-        /vol[0-9]*/@appstore/litv*) return 0 ;;
-        /volume[0-9]*/@appdata/litv*) return 0 ;;
-        /volume[0-9]*/@appstore/litv*) return 0 ;;
-        /var/apps/litv*) return 0 ;;
-    esac
-    return 1
+    # 只认有边界的 litv 或 litv/*，不再用 litv* 前缀（否则 litv-backup、litv-other 也会被当成自有）
+    printf '%s' "${p}" | grep -Eq '^/(vol(ume)?[0-9]+/@app(data|store)/litv|var/apps/litv)(/|$)' || return 1
+    # 去掉应用根下一层以上还含 .. 或空段的路径也不认
+    case "${p}" in */../*|*/./*|*/..|*/.) return 1 ;; esac
+    return 0
 }
 
 # 判断一个路径是否可以安全递归删除：
@@ -142,7 +147,7 @@ case "${ACTION}" in
                     log "跳过删除（无法证明是本应用创建的目录，请手工确认）: ${LIB_CANON}"
                 else
                     log "删除媒体库目录: ${LIB_CANON}"
-                    rm -rf "${LIB_CANON}" 2>/dev/null || log "警告: ${LIB_CANON} 删除失败"
+                    rm -rf --one-file-system -- "${LIB_CANON}" 2>/dev/null || log "警告: ${LIB_CANON} 删除失败"
                 fi
             elif [ -n "${LIB_ROOT}" ] && [ -z "${LIB_CANON}" ]; then
                 log "跳过删除（路径无法规范化，请手工确认）: ${LIB_ROOT}"

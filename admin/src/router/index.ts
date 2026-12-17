@@ -1,5 +1,6 @@
 import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
 import { isEdge } from '@/deploy'
+import LoginView from '@/views/LoginView.vue'
 
 /**
  * ★ 必须用 hash 模式：飞牛网关把 /app/litv/* 全量转发给后端 SPA 兜底路由，
@@ -9,7 +10,8 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/login',
     name: 'login',
-    component: () => import('@/views/LoginView.vue'),
+    // AppShell 已经静态引入登录页（按会话状态直接渲染），这里同样用静态引用，避免重复打包与警告
+    component: LoginView,
     meta: { title: '应急登录', bare: true },
   },
   {
@@ -59,7 +61,7 @@ const routes: RouteRecordRaw[] = [
     name: 'blocked',
     component: () => import('@/views/BlockedView.vue'),
     // 反向的例外：这项**只有边缘部署**才有（NAS 服务端没有这个接口）。
-    meta: { title: '屏蔽' },
+    meta: { title: '屏蔽', edgeOnly: true },
   },
   {
     path: '/live',

@@ -35,12 +35,12 @@ export function fetchMe(): Promise<Me> {
   return http.get<Me>('system/me', undefined, { silent: true })
 }
 
-export function fetchSystemInfo(): Promise<SystemInfo> {
-  return http.get<SystemInfo>('system/info', undefined, { silent: true })
+export function fetchSystemInfo(opts?: { signal?: AbortSignal }): Promise<SystemInfo> {
+  return http.get<SystemInfo>('system/info', undefined, { silent: true, signal: opts?.signal })
 }
 
-export function fetchSystemConfig(): Promise<SystemConfig> {
-  return http.get<SystemConfig>('system/config', undefined, { silent: true })
+export function fetchSystemConfig(opts?: { signal?: AbortSignal }): Promise<SystemConfig> {
+  return http.get<SystemConfig>('system/config', undefined, { silent: true, signal: opts?.signal })
 }
 
 /** 保存配置：调用方（设置页）自己 toast 成功/失败，这里 silent 免双份提示。 */
@@ -60,8 +60,8 @@ export function logoutAdmin(): Promise<void> {
 }
 
 /** 日志正文 + 服务端说明（面板空态要用 hint，不能自己猜原因）。 */
-export async function fetchLogView(lines = 200): Promise<LogView> {
-  const raw = await http.get<unknown>('system/logs', { lines }, { silent: true })
+export async function fetchLogView(lines = 200, opts?: { signal?: AbortSignal }): Promise<LogView> {
+  const raw = await http.get<unknown>('system/logs', { lines }, { silent: true, signal: opts?.signal })
   return normalizeLogView(raw)
 }
 

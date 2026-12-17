@@ -11,7 +11,8 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 // 出站目标校验与 Worker 共用一份（edge/src/net.ts）。
 // CI runner 上抓一个不可信 m3u 里写的内网地址，是能摸到云元数据端点的。
-import { checkFetchTarget, fetchGuarded } from "../src/net.ts";
+import { checkFetchTarget } from "../src/net.ts";
+import { safeFetch } from "./safe-fetch.mjs";
 
 const UA = process.env.SOURCE_UA || "VLC/3.0.20 LibVLC/3.0.20";
 // 「全局默认 UA」有两个用途：
@@ -262,9 +263,26 @@ function parseTXT(text) {
 // 诊断信息脱敏：日志在公开仓库里可见，不能把带账号的地址打出去。
 function redact(s) {
   return String(s)
-    .replace(/\/\/[^\s"']+/g, "//…")
-    .replace(/\b[A-Za-z0-9_-]{24,}\b/g, "…")
-    .slice(0, 100);
+    // 完整 URL：只保留协议与主机名，查询串/路径/凭据全部遮掉
+    .replace(/\b(?:https?|ftp|rtmp|rtsp|udp|rtp):\/\/[^\s"'<>]+/gi, (m) => {
+      try {
+        const u = new URL(m);
+        const host = u.hostname.replace(/\b[A-Za-z0-9_-]{20,}\b/g, "…");
+        return `${u.protocol}//${host}/…`;
+      } catch {
+        return "[url]";
+      }
+    })
+    .replace(/([?&](?:password|passwd|pwd|token|secret|apikey|api_key|auth|user|username|sign|key)=)[^&#\s"']*/gi, "$1…")
+    .replace(/\b[A-Za-z0-9_-]{20,}\b/g, "…")
+    .replace(/\/\/[^\s"']+/g, "//…");
+}
+
+// build.log 会进公开 CI 日志与失败摘要：所有 console 输出统一走脱敏。
+for (const level of ["log", "warn", "error"]) {
+  const orig = console[level].bind(console);
+  console[level] = (...args) =>
+    orig(...args.map((a) => (typeof a === "string" ? redact(a) : a)));
 }
 
 // ---------- 流域名重写 ----------
@@ -457,7 +475,7 @@ async function loadSources() {
         // 那样会表现为"重建成功但一个频道都没有"，极难排查。
         failBuild(
           `SOURCES_FILE（${file}）不是可解析的 JSON，拒绝继续。` +
-            `前 120 字符：${redact(raw.trimStart())}`,
+            `前 120 字符：${redact(raw.trimStart()).slice(0, 120)}`,
         );
       }
 
@@ -504,7 +522,7 @@ async function fetchOne(src, index) {
   }
 
   try {
-    const res = await fetchGuarded(src.url, {
+    const res = await safeFetch(src.url, {
       headers,
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
@@ -554,7 +572,7 @@ async function fetchOne(src, index) {
         console.warn(`[${label}] 响应是空的`);
         return { entries: [], status: "empty" };
       default:
-        console.warn(`[${label}] 认不出格式，开头是：${redact(text.trimStart())}`);
+        console.warn(`[${label}] 认不出格式，开头是：${redact(text.trimStart()).slice(0, 120)}`);
         return { entries: [], status: "unknown" };
     }
 
@@ -991,7 +1009,7 @@ async function buildEpg(channels, urls) {
       continue;
     }
     try {
-      const res = await fetchGuarded(u, {
+      const res = await safeFetch(u, {
         headers: { "User-Agent": UA, Accept: "*/*" },
         signal: AbortSignal.timeout(60_000),
       });
@@ -1328,7 +1346,7 @@ async function main() {
   const epgInD1 = process.env.LITV_EPG_IN_D1 === "1";
 
   if (!epgInD1) {
-    console.log(`[EPG] 不灌库（客户端自己解析），下发地址：${[...epgUrls].join(", ") || "(源里没有)"}`);
+    console.log(`[EPG] 不灌库（客户端自己解析），下发地址数：${epgUrls.size}（地址含凭据，已脱敏不打印）`);
     await writeFile(`${SQL_DIR}/epg.sql`, "-- 节目单不进 D1：地址随 bootstrap 下发给客户端\n", "utf8");
   } else if (nowTs - epgLast < EPG_MIN_INTERVAL_SEC) {
     const hours = Math.round((nowTs - epgLast) / 3600);

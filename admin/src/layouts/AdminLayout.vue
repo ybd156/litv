@@ -4,10 +4,10 @@ import { NButton, NIcon, NMenu, NTag, useMessage, type MenuOption } from 'naive-
 import { useRoute, useRouter } from 'vue-router'
 import Icon from '@/components/Icon.vue'
 import type { IconName } from '@/components/icons'
-import { mockEnabled } from '@/api/mock'
+import { mockEnabled } from '@/api/mockMode'
 import { adminToken, setAdminToken } from '@/api/http'
 import { logoutAdmin } from '@/api/modules/system'
-import { canWrite, session } from '@/session'
+import { canWrite, markUnauthenticated, session } from '@/session'
 import { isEdge } from '@/deploy'
 
 const route = useRoute()
@@ -35,7 +35,7 @@ const navItems: NavItem[] = [
   { key: 'dashboard', label: '概览', icon: 'dashboard' },
   { key: 'sources', label: '源管理', icon: 'sources' },
   { key: 'channels', label: '频道管理', icon: 'channels' },
-  { key: 'blocked', label: '屏蔽', icon: 'close' },
+  { key: 'blocked', label: '屏蔽', icon: 'close', edgeOnly: true },
   { key: 'epg', label: 'EPG 管理', icon: 'epg' },
   { key: 'logos', label: '台标', icon: 'image' },
   { key: 'logs', label: '日志', icon: 'logs', edgeUnsupported: true },
@@ -80,8 +80,7 @@ async function logout(): Promise<void> {
   }
   setAdminToken('')
   hasPasswordSession.value = false
-  session.me = null
-  session.state = 'unauthenticated'
+  markUnauthenticated()
   loggingOut.value = false
   void router.replace({ name: 'login' })
   if (revoked) message.success('已退出登录')
@@ -112,7 +111,14 @@ onMounted(() => {
       />
 
       <div class="sider-foot">
-        <NButton quaternary size="tiny" block @click="collapsed = !collapsed">
+        <NButton
+          quaternary
+          size="tiny"
+          block
+          :aria-label="collapsed ? '展开侧边栏' : '收起侧边栏'"
+          :aria-expanded="!collapsed"
+          @click="collapsed = !collapsed"
+        >
           {{ collapsed ? '»' : '« 收起' }}
         </NButton>
       </div>
@@ -275,6 +281,15 @@ onMounted(() => {
   border-bottom: 1px solid rgba(224, 169, 74, 0.26);
 }
 @media (max-width: 760px) {
+  .topbar {
+    padding: 0 12px;
+  }
+  .user .name {
+    max-width: 72px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .content {
     padding: 16px 12px 32px;
   }

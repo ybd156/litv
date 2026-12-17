@@ -14,6 +14,7 @@ import * as channelsApi from '@/api/modules/channels'
 import type { Device, Source, SystemInfo } from '@/api/types'
 import { fmtCount, fmtDuration, timeAgo, toMillis } from '@/utils/format'
 import { derivedSourceStatus, sourceError } from '@/utils/sourceStatus'
+import { toErrorMessage } from '@/api/errors'
 
 const router = useRouter()
 
@@ -21,41 +22,76 @@ interface DashData {
   info: SystemInfo | null
   devices: Device[]
   sources: Source[]
-  channelTotal: number
+  channelTotal: number | null
+  /** 各块是否真的拿到了数据：false = 请求失败（未知），不是「0」 */
+  ok: { info: boolean; devices: boolean; sources: boolean; channels: boolean }
+  /** 部分失败的区块名（用于顶部提示，不把未知显示成绿色正常） */
+  failed: string[]
 }
 
-const { data, loading, error, run } = useAsyncData<DashData>(async () => {
+/** 部分失败时展示的区块名（用于顶部提示，不把未知显示成绿色正常） */
+const failedParts = computed(() => data.value?.failed ?? [])
+
+const { data, loading, error, refreshError, run } = useAsyncData<DashData>(async (signal) => {
   const [info, devices, sources, channels] = await Promise.allSettled([
-    systemApi.fetchSystemInfo(),
-    devicesApi.listDevices(),
-    sourcesApi.listSources(),
-    channelsApi.listChannels({ page: 1, size: 1 }),
+    systemApi.fetchSystemInfo({ signal }),
+    devicesApi.listDevices({ signal }),
+    sourcesApi.listSources({ signal }),
+    channelsApi.listChannels({ page: 1, size: 1 }, { signal }),
   ])
+  const results = [
+    ['服务信息', info],
+    ['终端设备', devices],
+    ['直播源', sources],
+    ['频道统计', channels],
+  ] as const
+  const failed = results.filter(([, r]) => r.status === 'rejected').map(([label]) => label)
+  // 全部失败：按首屏错误处理（显示错误块 + 重试），而不是画一套全 0 的假健康面板
+  if (failed.length === results.length) {
+    const first = results[0][1] as PromiseRejectedResult
+    throw new Error(`概览数据全部加载失败：${toErrorMessage(first.reason)}`)
+  }
   return {
     info: info.status === 'fulfilled' ? info.value : null,
     devices: devices.status === 'fulfilled' ? devices.value : [],
     sources: sources.status === 'fulfilled' ? sources.value : [],
-    channelTotal: channels.status === 'fulfilled' ? channels.value.total : 0,
+    channelTotal: channels.status === 'fulfilled' ? channels.value.total : null,
+    ok: {
+      info: info.status === 'fulfilled',
+      devices: devices.status === 'fulfilled',
+      sources: sources.status === 'fulfilled',
+      channels: channels.status === 'fulfilled',
+    },
+    failed,
   }
 })
 
 const info = computed(() => data.value?.info ?? null)
 const devices = computed(() => data.value?.devices ?? [])
 const sources = computed(() => data.value?.sources ?? [])
+const ok = computed(() => data.value?.ok ?? { info: false, devices: false, sources: false, channels: false })
 
-const onlineDevices = computed(() =>
-  info.value?.devices_online ?? devices.value.filter((d) => d.online).length,
-)
-const channelTotal = computed(() => info.value?.channels_total ?? data.value?.channelTotal ?? 0)
+/** undefined = 数据源失败，界面显示「—」而不是 0 / 全绿 */
+const onlineDevices = computed<number | undefined>(() => {
+  if (typeof info.value?.devices_online === 'number') return info.value.devices_online
+  return ok.value.devices ? devices.value.filter((d) => d.online).length : undefined
+})
+const channelTotal = computed<number | undefined>(() => {
+  if (typeof info.value?.channels_total === 'number') return info.value.channels_total
+  return data.value?.channelTotal ?? undefined
+})
+const infoAvailable = computed(() => ok.value.info && info.value !== null)
 const playsToday = computed(() => info.value?.plays_today)
 /**
  * 失效源计数：`info.sources_failed` 优先（服务端聚合），
  * 没有就按与源管理页**同一套**推导（`utils/sourceStatus.ts`）从列表里数。
  * 只认 `status === 'error'` 的话，连上没升级的 NAS 时这里会恒为 0。
  */
-const failedSources = computed(
-  () => info.value?.sources_failed ?? sources.value.filter((s) => derivedSourceStatus(s) === 'error').length,
-)
+const failedSources = computed<number | undefined>(() => {
+  if (typeof info.value?.sources_failed === 'number') return info.value.sources_failed
+  if (!ok.value.sources) return undefined
+  return sources.value.filter((s) => derivedSourceStatus(s) === 'error').length
+})
 const pendingDevices = computed(() => devices.value.filter((d) => d.status === 'pending').length)
 
 interface Activity {
@@ -104,7 +140,7 @@ onMounted(() => void run())
   <div>
     <PageHeader title="概览" subtitle="家里的电视现在什么情况，一眼看清。数据来自服务端实时状态。">
       <template #actions>
-        <NButton size="small" :loading="loading" @click="run(true)">
+        <NButton size="small" :loading="loading" @click="data ? run(true) : run()">
           <template #icon><Icon name="refresh" :size="15" /></template>
           刷新
         </NButton>
@@ -114,25 +150,38 @@ onMounted(() => void run())
     <StateBlock
       :loading="loading && !data"
       :error="error"
+      :stale-error="refreshError"
       :min-height="320"
       @retry="run()"
     >
+      <div v-if="failedParts.length > 0" class="partial-note" role="status">
+        <Icon name="warning" :size="15" />
+        <span>
+          部分数据暂未加载出来（{{ failedParts.join('、') }}），对应指标显示为「—」而不是 0；
+          其余数据正常。
+        </span>
+        <NButton size="tiny" secondary :loading="loading" @click="run(true)">重试</NButton>
+      </div>
       <div class="grid">
         <StatCard
           label="在线终端"
-          :value="fmtCount(onlineDevices)"
+          :value="onlineDevices === undefined ? '—' : fmtCount(onlineDevices)"
           unit="台"
           icon="devices"
           tone="primary"
-          :hint="`共 ${devices.length} 台已绑定${pendingDevices ? `，${pendingDevices} 台待批准` : ''}`"
+          :hint="
+            !ok.devices && !infoAvailable
+              ? '终端数据暂缺（加载失败），可稍后重试'
+              : `共 ${devices.length} 台已绑定${pendingDevices ? `，${pendingDevices} 台待批准` : ''}`
+          "
         />
         <StatCard
           label="频道总数"
-          :value="fmtCount(channelTotal)"
+          :value="channelTotal === undefined ? '—' : fmtCount(channelTotal)"
           unit="个"
           icon="channels"
           tone="success"
-          hint="含所有分组，已禁用的也计算在内"
+          :hint="channelTotal === undefined ? '频道统计暂缺（加载失败）' : '含所有分组，已禁用的也计算在内'"
         />
         <StatCard
           label="今日起播次数"
@@ -140,15 +189,27 @@ onMounted(() => void run())
           unit="次"
           icon="play"
           tone="neutral"
-          :hint="playsToday === undefined ? '服务端暂未提供该统计（见下方说明）' : '今天所有终端切台/起播的累计次数'"
+          :hint="
+            playsToday !== undefined
+              ? '今天所有终端切台/起播的累计次数'
+              : !infoAvailable
+                ? '服务信息暂缺（加载失败），无法确认该统计'
+                : '服务端暂未提供该统计（见下方说明）'
+          "
         />
         <StatCard
           label="失效源"
-          :value="fmtCount(failedSources)"
+          :value="failedSources === undefined ? '—' : fmtCount(failedSources)"
           unit="个"
           icon="warning"
-          :tone="failedSources > 0 ? 'danger' : 'success'"
-          :hint="failedSources > 0 ? '这些源最近一次拉取失败，去源管理看看' : '所有源最近一次拉取都正常'"
+          :tone="failedSources === undefined ? 'neutral' : failedSources > 0 ? 'danger' : 'success'"
+          :hint="
+            failedSources === undefined
+              ? '源状态暂缺（加载失败）'
+              : failedSources > 0
+                ? '这些源最近一次拉取失败，去源管理看看'
+                : '所有源最近一次拉取都正常'
+          "
         />
       </div>
 
@@ -185,10 +246,10 @@ onMounted(() => void run())
             <NTag v-if="info?.version" size="small" :bordered="false">{{ info.version }}</NTag>
           </div>
           <dl class="kv">
-            <div><dt>运行时长</dt><dd>{{ fmtDuration(info?.uptime_seconds) }}</dd></div>
-            <div><dt>当前并发流</dt><dd>{{ info?.active_streams ?? '—' }} 路</dd></div>
-            <div><dt>系统架构</dt><dd class="mono">{{ info?.arch ?? '—' }}</dd></div>
-            <div><dt>源数量</dt><dd>{{ sources.length }} 个</dd></div>
+            <div><dt>运行时长</dt><dd>{{ infoAvailable ? fmtDuration(info?.uptime_seconds) : '—' }}</dd></div>
+            <div><dt>当前并发流</dt><dd>{{ infoAvailable && info?.active_streams != null ? `${info.active_streams} 路` : '—' }}</dd></div>
+            <div><dt>系统架构</dt><dd class="mono">{{ infoAvailable ? (info?.arch ?? '—') : '—' }}</dd></div>
+            <div><dt>源数量</dt><dd>{{ ok.sources ? `${sources.length} 个` : '—' }}</dd></div>
           </dl>
 
           <div class="quick">
@@ -206,7 +267,7 @@ onMounted(() => void run())
             </NButton>
           </div>
 
-          <p v-if="playsToday === undefined" class="note">
+          <p v-if="playsToday === undefined && infoAvailable" class="note">
             <Icon name="warning" :size="14" />
             概览里的「今日起播次数」需要服务端在
             <code class="mono">GET /api/v1/system/info</code> 里带上
@@ -373,5 +434,22 @@ onMounted(() => void run())
 }
 .note code {
   color: #e0c48c;
+}
+.partial-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #d8a856;
+  background: rgba(224, 169, 74, 0.09);
+  border: 1px solid rgba(224, 169, 74, 0.24);
+}
+.partial-note span {
+  flex: 1 1 220px;
 }
 </style>

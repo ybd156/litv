@@ -70,15 +70,28 @@ replace_line_marked() {
 yaml_dq() {
     local s="$1"
     case "${s}" in
-        *$'\n'*) return 1 ;;
+        *$'\n'*|*$'\r'*) return 1 ;;
     esac
-    local out="" i=0 n=${#s} ch
+    local out="" i=0 n=${#s} ch code
     while [ "$i" -lt "$n" ]; do
         ch="${s:$i:1}"
         case "${ch}" in
             \\) out="${out}\\\\" ;;
             \")  out="${out}\\\"" ;;
-            *)  out="${out}${ch}" ;;
+            $'\t') out="${out}\\t" ;;
+            *)
+                # 其余 C0 控制字符与 DEL 一律转成 \xNN，避免破坏 YAML 标量
+                if LC_ALL=C printf '%d' "'${ch}" >/dev/null 2>&1; then
+                    code=$(LC_ALL=C printf '%d' "'${ch}" 2>/dev/null || echo 32)
+                    if [ "${code}" -lt 32 ] || [ "${code}" -eq 127 ]; then
+                        out="${out}$(printf '\\x%02x' "${code}")"
+                    else
+                        out="${out}${ch}"
+                    fi
+                else
+                    out="${out}${ch}"
+                fi
+                ;;
         esac
         i=$((i + 1))
     done
@@ -95,13 +108,26 @@ chmod +x "${TRIM_APPDEST}"/server/litvd* 2>/dev/null || true
 
 # ---- 2. 校验向导输入 ----
 PORT="${wizard_port:-}"
-PORT="$(printf '%s' "${PORT}" | tr -dc '0-9')"
+PORT="${PORT%$'\r'}"
 if [ -z "${PORT}" ]; then
     PORT="${DEFAULT_PORT}"
     log "未提供端口，使用默认 ${DEFAULT_PORT}"
-elif [ "${PORT}" -lt 1 ] || [ "${PORT}" -gt 65535 ]; then
-    log "端口 ${PORT} 非法（1-65535），回退为 ${DEFAULT_PORT}"
-    PORT="${DEFAULT_PORT}"
+else
+    case "${PORT}" in
+        *[!0-9]*)
+            log "端口 ${PORT} 含非数字字符，回退为 ${DEFAULT_PORT}"
+            PORT="${DEFAULT_PORT}"
+            ;;
+        *)
+            PORT_NUM="$((10#${PORT}))"
+            if [ "${PORT_NUM}" -lt 1 ] || [ "${PORT_NUM}" -gt 65535 ]; then
+                log "端口 ${PORT} 非法（1-65535），回退为 ${DEFAULT_PORT}"
+                PORT="${DEFAULT_PORT}"
+            else
+                PORT="${PORT_NUM}"
+            fi
+            ;;
+    esac
 fi
 
 ADMIN_PWD="${wizard_admin_password:-}"
@@ -141,6 +167,12 @@ if [ -f "${CONFIG}" ]; then
     fi
     if grep -q '@@GATEWAY_SOCKET@@' "${CONFIG}"; then
         replace_line_marked "${CONFIG}" '@@GATEWAY_SOCKET@@' "  gateway_socket: \"${TRIM_APPDEST}/app.sock\"   # @@GATEWAY_SOCKET@@"
+    fi
+    if grep -q '@@DB_PATH@@' "${CONFIG}"; then
+        replace_line_marked "${CONFIG}" '@@DB_PATH@@' "  path: \"${DATA_DIR}/litv.db\"          # @@DB_PATH@@"
+    fi
+    if grep -q '@@CACHE_DIR@@' "${CONFIG}"; then
+        replace_line_marked "${CONFIG}" '@@CACHE_DIR@@' "  cache_dir: \"${DATA_DIR}/cache\"       # @@CACHE_DIR@@"
     fi
 else
     [ -f "${TEMPLATE}" ] || die "配置模板缺失: ${TEMPLATE}（安装包不完整，请重新下载 .fpk）"
@@ -203,20 +235,50 @@ printf '%s' "${PORT}" >"${PORT_FILE}" 2>/dev/null || log "警告: 端口文件�
 # 媒体库根目录（录播/播放列表）：用户选了就建好并记录，服务端与共享目录都读这个文件
 LIB_ROOT="${wizard_data_path:-}"
 case "${LIB_ROOT}" in
-    *$'\n'*) LIB_ROOT="" ;;
+    *$'\n'*|*$'\r'*) LIB_ROOT="" ;;
 esac
 if [ -n "${LIB_ROOT}" ]; then
-    if mkdir -p "${LIB_ROOT}" 2>/dev/null; then
-        printf '%s' "${LIB_ROOT}" >"${DATA_PATH_FILE}" 2>/dev/null || true
-        # 只改我们自己创建的目录权限，不动用户上级目录
-        chmod 0770 "${LIB_ROOT}" 2>/dev/null || true
-        if [ "$(id -u)" = "0" ] && [ -n "${TRIM_USERNAME:-}" ]; then
-            chown "${TRIM_USERNAME}:${TRIM_GROUPNAME:-${TRIM_USERNAME}}" "${LIB_ROOT}" 2>/dev/null || true
-        fi
-        log "媒体库目录: ${LIB_ROOT}"
+    # 规范化并拒绝符号链接：不跟随链接去 chmod/chown 别的目录
+    if command -v realpath >/dev/null 2>&1; then
+        CANON="$(realpath -m -- "${LIB_ROOT}" 2>/dev/null || true)"
     else
-        log "警告: 无法创建媒体库目录 ${LIB_ROOT}，回退到 ${TRIM_PKGVAR}/library"
+        CANON=""
+    fi
+    if [ -z "${CANON}" ] || [ "${CANON}" = "/" ]; then
+        log "警告: 媒体库目录路径非法，忽略: ${LIB_ROOT}"
         rm -f "${DATA_PATH_FILE}" 2>/dev/null || true
+    elif [ -L "${LIB_ROOT}" ] || [ -L "${CANON}" ]; then
+        log "警告: 媒体库目录是符号链接，拒绝使用: ${LIB_ROOT}"
+        rm -f "${DATA_PATH_FILE}" 2>/dev/null || true
+    else
+        LIB_ROOT="${CANON}"
+        if [ -d "${LIB_ROOT}" ]; then
+            # 已存在目录：只校验可写，不改权限/属主（可能被别的服务共用）
+            if [ -w "${LIB_ROOT}" ] || { [ "$(id -u)" = "0" ]; }; then
+                printf '%s' "${LIB_ROOT}" >"${DATA_PATH_FILE}" 2>/dev/null || true
+                log "媒体库目录（已存在，保留原权限）: ${LIB_ROOT}"
+            else
+                log "警告: 媒体库目录不可写 ${LIB_ROOT}，回退到 ${TRIM_PKGVAR}/library"
+                rm -f "${DATA_PATH_FILE}" 2>/dev/null || true
+            fi
+        elif [ -e "${LIB_ROOT}" ]; then
+            log "警告: 媒体库路径已存在但不是目录，忽略: ${LIB_ROOT}"
+            rm -f "${DATA_PATH_FILE}" 2>/dev/null || true
+        else
+            if mkdir -p "${LIB_ROOT}" 2>/dev/null; then
+                printf '%s' "${LIB_ROOT}" >"${DATA_PATH_FILE}" 2>/dev/null || true
+                printf '%s' "${LIB_ROOT}" >"${TRIM_PKGVAR}/library_owned" 2>/dev/null || true
+                # 只改我们自己新建的目录权限，不动用户上级目录
+                chmod 0770 "${LIB_ROOT}" 2>/dev/null || true
+                if [ "$(id -u)" = "0" ] && [ -n "${TRIM_USERNAME:-}" ]; then
+                    chown "${TRIM_USERNAME}:${TRIM_GROUPNAME:-${TRIM_USERNAME}}" "${LIB_ROOT}" 2>/dev/null || true
+                fi
+                log "媒体库目录（新建）: ${LIB_ROOT}"
+            else
+                log "警告: 无法创建媒体库目录 ${LIB_ROOT}，回退到 ${TRIM_PKGVAR}/library"
+                rm -f "${DATA_PATH_FILE}" 2>/dev/null || true
+            fi
+        fi
     fi
 fi
 

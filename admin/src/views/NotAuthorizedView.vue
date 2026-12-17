@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { NButton } from 'naive-ui'
 import { loadSession } from '@/session'
-import { mockEnabled } from '@/api/mock'
 import { hasGateway, isEdge, isServer } from '@/deploy'
 
 // 三种情况说的话不一样：网关部署不该提口令，边缘/自建也不该提飞牛桌面。
@@ -56,10 +55,6 @@ function reload(): void {
         <NButton v-if="gateway" quaternary tag="a" href="#/login">用密码登录（应急）</NButton>
       </div>
 
-      <p v-if="mockEnabled()" class="mock-tip">
-        当前是 Mock 模式：地址后加 <code>?mock=1</code> 可绕过身份校验看界面，
-        <code>?mock=unauth</code> 就是你现在看到的这一页。
-      </p>
     </div>
   </div>
 </template>

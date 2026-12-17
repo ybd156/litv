@@ -69,27 +69,33 @@ auth:
 ### 方式 0：一键脚本（最快，SSH 一条命令）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/install.sh | bash
+# 先落盘 + 校验再执行；非交互（无 tty）环境必须带 --yes
+curl -fsSL -o /tmp/litv-install.sh https://raw.githubusercontent.com/ybd156/litv/main/scripts/install.sh
+curl -fsSL -o /tmp/litv-install.sh.sha256 https://raw.githubusercontent.com/ybd156/litv/main/scripts/SHA256SUMS
+( cd /tmp && grep ' scripts/install.sh$' litv-install.sh.sha256 | sed 's#scripts/install.sh#litv-install.sh#' | sha256sum -c - ) \
+  && bash /tmp/litv-install.sh --yes
 ```
 
 它会：检查 docker/compose → 建 `/opt/litv/data` 并把属主改成 10001 → **生成一份 `config.yaml`
 （管理密码留空，首次打开管理台时自己设）**（已存在则不覆盖）→ 写编排 → **装一个 `litv` 管理命令**
 → 拉镜像 → 启动 → 等健康检查，最后把访问地址和常用命令打印出来。
+`litv` 管理命令从固定的发布 tag（`LITV_CLI_TAG`，默认 `v<所装版本>` 或 `v0.1.24`）下载，
+并用同 tag 的 `scripts/SHA256SUMS` 校验（`LITV_CLI_SHA256` 可覆盖）；校验不通过时不安装管理命令。
+`docker compose pull/up` 失败会回滚到之前的编排文件。
 
 **默认只绑 `127.0.0.1`**（对外交给 1Panel 反代），所以默认不会把端口暴露到公网。
 
 跑起来会**让你选版本**（列出 GHCR 上的版本，回车=最新，也可以直接输 `0.1.24`）：
 
 ```bash
-# 只想看有哪些版本
-curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/install.sh | bash -s -- --list
+# 只想看有哪些版本（先按上面的方式把脚本落盘到 /tmp/litv-install.sh 并校验）
+bash /tmp/litv-install.sh --list
 
 # 指定版本 + 指定端口 + 装完就开自动升级（每天 04:30 检查一次）
-curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/install.sh \
-  | bash -s -- --version 0.1.24 --port 28027 --auto-upgrade daily
+bash /tmp/litv-install.sh --version 0.1.24 --port 28027 --auto-upgrade daily --yes
 
 # 想让局域网直接访问（不经反代）：加 --public，绑 0.0.0.0
-curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/install.sh | bash -s -- --public
+bash /tmp/litv-install.sh --public --yes
 ```
 
 参数一览：
@@ -101,7 +107,7 @@ curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/install.sh
 | `--dir <路径>` | 安装目录 | `/opt/litv` |
 | `--port <端口>` | 宿主端口 | `28027` |
 | `--localhost` / `--public` | 绑 `127.0.0.1` / `0.0.0.0` | `127.0.0.1` |
-| `--auto-upgrade <daily\|weekly\|HH:MM\|off>` | 自动升级时间 | `off` |
+| `--auto-upgrade <daily\|HH:MM\|off>` | 自动升级时间（`weekly` 已不支持，会直接报错） | `off` |
 | `--yes` | 不问直接装 | 交互确认 |
 
 脚本是幂等的：重复执行不会覆盖已有 `config.yaml` 和密码。
@@ -112,7 +118,7 @@ curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/install.sh
 ### 方式 A：直接拉 GitHub 上的镜像（推荐，服务器不用编译）
 
 镜像由 `.github/workflows/docker-image.yml` 在 GitHub Actions 里构建并推到 `ghcr.io/ybd156/litv`
-（推 `v*` tag 或手动跑一次该工作流就会出镜像，标签是版本号 + `latest`）。
+（推 `v*` tag 才会同时推「版本号 + `latest`」；main 推送与手动触发只推 `edge` 与 `sha-<short>`，不会覆盖已发布版本或 `latest`）。
 
 1Panel → **应用** → **编排** → **创建编排**，编排内容用仓库里的 **`docker-compose.image.yml`**
 （若你用的是自己的 fork，把里面的 `ghcr.io/ybd156/litv` 换成你自己的仓库地址）。
@@ -313,14 +319,18 @@ litv logs -n 200       # 最近日志
 ```bash
 litv auto on           # 每天 04:30 检查一次（systemd timer）
 litv auto on 02:15     # 自定义时间
-litv auto on weekly    # 每周一次
+litv auto on 04:30     # 每天 04:30；也接受 HH:MM 格式的具体时间
 litv auto status
 litv auto off
 ```
 
 定时任务只做 `litv upgrade --auto`：**没有新版本就什么都不干**（不会重复重启）。没有 systemd 的机器会退化成 crontab。
 
-> 手动装的环境（没用一键脚本）也能用：`curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/litv -o /opt/litv/litv && chmod +x /opt/litv/litv`，
+> 手动装的环境（没用一键脚本）也能用：`# 用与安装脚本相同的固定 tag + SHA256SUMS 校验方式获取：
+TAG=v0.1.24
+curl -fsSL "https://raw.githubusercontent.com/ybd156/litv/${TAG}/scripts/litv" -o /opt/litv/litv
+curl -fsSL "https://raw.githubusercontent.com/ybd156/litv/${TAG}/scripts/SHA256SUMS" -o /tmp/litv-SHA256SUMS
+( cd /opt/litv && grep ' scripts/litv$' /tmp/litv-SHA256SUMS | sed 's#scripts/litv#litv#' | sha256sum -c - ) && chmod +x /opt/litv/litv`，
 > 然后 `/opt/litv/litv upgrade`。
 
 源码构建部署的升级仍然是这样（`data/` 不受影响）：
@@ -338,17 +348,22 @@ docker compose up -d --build     # 或用 1Panel 编排里的「重建」
 
 ```bash
 # 卸载程序，保留数据（推荐，重装能接着用）
-curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/uninstall.sh | bash
+curl -fsSL -o /tmp/litv-uninstall.sh https://raw.githubusercontent.com/ybd156/litv/main/scripts/uninstall.sh
+curl -fsSL -o /tmp/litv-uninstall.sh.sha256 https://raw.githubusercontent.com/ybd156/litv/main/scripts/SHA256SUMS
+( cd /tmp && grep ' scripts/uninstall.sh$' litv-uninstall.sh.sha256 | sed 's#scripts/uninstall.sh#litv-uninstall.sh#' | sha256sum -c - ) \
+  && bash /tmp/litv-uninstall.sh --yes
 
 # 连 /opt/litv/data 一起删（数据库、配置、录播、时移缓存，不可恢复）
-curl -fsSL https://raw.githubusercontent.com/ybd156/litv/main/scripts/uninstall.sh | bash -s -- --purge
+bash /tmp/litv-uninstall.sh --purge --yes
 
 # 装在自定义目录、想保留镜像
 curl -fsSL .../uninstall.sh | bash -s -- --dir /data/litv --keep-image
 ```
 
 它做四件事：关掉自动升级（systemd timer / crontab）→ 停容器并删容器网络 →（默认）删本地镜像 →
-删 `/usr/local/bin/litv`；最后按 `--purge` 决定删不删整个目录。
+删 `/usr/local/bin/litv`；最后按 `--purge` 决定删不删整个目录。无 tty 时必须显式 `--yes`，否则默认中止；
+目标目录先做 `realpath -m` 规范化并拒绝符号链接，只接受 `/opt/litv`、`/srv/litv`、`~/.litv`、`~/litv` 等白名单安装根；
+`.litv.conf` 按白名单逐行解析，不再 `source`。
 
 安全护栏：只接受「目录里有 `docker-compose.yml` 且提到 `ghcr.io/ybd156/litv`」的路径，
 并拒绝 `/`、`/opt`、`/usr` 这类系统目录；`--purge` 时还会再确认一次目录内容。

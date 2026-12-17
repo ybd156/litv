@@ -51,9 +51,35 @@ func (a *API) createBindCode(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		DeviceID int64 `json:"device_id"`
 	}
-	_ = decode(r, &body)
-	code := randomCode(6)
+	if err := decode(r, &body); err != nil {
+		fail(w, http.StatusBadRequest, 1001, "参数错误: "+err.Error())
+		return
+	}
+	if body.DeviceID < 0 {
+		fail(w, http.StatusBadRequest, 1001, "device_id 不合法")
+		return
+	}
+	if body.DeviceID > 0 {
+		exists, err := a.st.DeviceExists(r.Context(), body.DeviceID)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, 5001, err.Error())
+			return
+		}
+		if !exists {
+			fail(w, http.StatusNotFound, 3001, "设备不存在")
+			return
+		}
+	}
+	code, err := randomCode(6)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, 5001, "生成绑定码失败")
+		return
+	}
 	if err := a.st.CreateBindCode(r.Context(), code, body.DeviceID, 300); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			fail(w, http.StatusNotFound, 3001, "设备不存在")
+			return
+		}
 		fail(w, http.StatusInternalServerError, 5001, err.Error())
 		return
 	}

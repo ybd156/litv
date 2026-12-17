@@ -11,21 +11,33 @@
 # 选这个镜像 → Package settings → Change visibility → public。
 # 不想改成 public 的话，先在服务器上 `docker login ghcr.io`（用带 read:packages 的 token）。
 #
-# 锁定版本比 latest 稳：把下面的 LITV_VERSION 改成具体版本号，升级时手改一处。
+# 默认锁定到当前发布版本（与 DEFAULT_VERSION 一致），不再默认追 latest；
+# 升级时显式设置 LITV_VERSION=<x.y.z>，或改用 latest 前先确认已发布 tag 对应的版本。
 
 services:
   litv:
-    image: ghcr.io/ybd156/litv:${LITV_VERSION:-latest}
+    image: ghcr.io/ybd156/litv:${LITV_VERSION:-0.1.24}
     container_name: litv
     restart: unless-stopped
     ports:
-      # 只给 1Panel 的 OpenResty 反代用的话，可以改成 "127.0.0.1:28027:28027"，
-      # 这样公网只能经反代访问（推荐）。
-      - "28027:28027"
+      # 默认只绑本机回环，由 1Panel 的 OpenResty 反代对外；确需直连再改回 "28027:28027"。
+      - "127.0.0.1:28027:28027"
     volumes:
       - ./data:/app/data
     environment:
       TZ: Asia/Shanghai
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:28027/api/v1/health"]
       interval: 30s

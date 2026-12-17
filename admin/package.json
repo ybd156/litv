@@ -10,6 +10,7 @@
     "build": "vue-tsc --noEmit -p tsconfig.json && vite build",
     "build:mock": "vue-tsc --noEmit -p tsconfig.json && vite build --mode mock --outDir dist-mock",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json",
+    "test": "node --test tests/format.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

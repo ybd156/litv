@@ -27,7 +27,7 @@ on:
       - '.github/workflows/native-build.yml'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: native-build
@@ -36,6 +36,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
     strategy:
       fail-fast: false
       matrix:
@@ -59,6 +64,8 @@ jobs:
       SKIP_MPV: "0"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: 准备 JDK 17
         uses: actions/setup-java@v6
@@ -93,7 +100,10 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential perl pkg-config nasm yasm libtool autoconf automake >/dev/null
-          pip3 install --quiet "cmake==3.31.6" ninja meson
+          # 用独立 venv 装构建工具，避开 Ubuntu 24.04 的 PEP 668 externally-managed 限制
+          python3 -m venv "$RUNNER_TEMP/tools-venv"
+          "$RUNNER_TEMP/tools-venv/bin/pip" install --quiet "cmake==3.31.6" ninja meson
+          echo "$RUNNER_TEMP/tools-venv/bin" >> "$GITHUB_PATH"
           cmake --version | head -1
           ninja --version
           meson --version
@@ -103,7 +113,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.native-build
-          key: native-${{ matrix.abi }}-${{ hashFiles('android/native/build-libmpv.sh') }}
+          # 键里带上工具脚本与依赖清单的哈希，脚本一改缓存自然失效，不靠手工清缓存
+          key: native-${{ matrix.abi }}-${{ hashFiles('android/native/build-libmpv.sh', 'android/native/**') }}
           restore-keys: |
             native-${{ matrix.abi }}-
 
@@ -111,9 +122,11 @@ jobs:
       # 仓库里的 libmpv.so 是用某个特定版本的 ffmpeg 编的，
       # 换 ffmpeg 版本很容易让它的符号找不到，运行时 dlopen 才炸。
       - name: 备份仓库里的旧库
+        env:
+          ABI: ${{ matrix.abi }}
         run: |
           mkdir -p /tmp/old-libs
-          cp -f android/app/src/main/jniLibs/${{ matrix.abi }}/*.so /tmp/old-libs/ 2>/dev/null || true
+          cp -f "android/app/src/main/jniLibs/${ABI}/"*.so /tmp/old-libs/ 2>/dev/null || true
           ls /tmp/old-libs | head -20
 
       # 这个坑踩了三次：注释插进反斜杠续行的命令中间，续行被注释截断，
@@ -136,22 +149,28 @@ jobs:
       # 链接阶段就会因为缺符号直接失败，天然是更强的校验。
       - name: ABI 兼容性检查（新库能不能配旧 libmpv）
         if: env.SKIP_MPV == '1'
+        env:
+          ABI: ${{ matrix.abi }}
         run: |
           # 用 Python 直接解析 ELF，不依赖 nm/objdump——
           # 实测那两个工具在 NDK 编出来并 strip 过的 .so 上会返回空，
           # 导致门禁静默失效、给出假的「兼容」结论。
-          python3 tools/checks/check-av-abi.py             android/app/src/main/jniLibs/${{ matrix.abi }}             /tmp/old-libs
+          python3 tools/checks/check-av-abi.py "android/app/src/main/jniLibs/${ABI}" /tmp/old-libs
 
       - name: 校验 libplayer 与 ffmpeg 同代（JNI 符号闭环）
         # 为什么必须有：仓库里提交着旧的 libplayer.so，/collect/ 只会覆盖同名文件，
         # 编失败也照样能把旧文件传上来 → CI 绿、真机 dlopen 缺符号（2026-11-24 踩过）。
         # 这条检查直接看 APK 里那套库的 .dynsym：libplayer/libmpv 引用的 av_jni_*
         # 必须被同目录 libav* 定义，且 libplayer 必须导出 JNI 入口。
-        run: python3 tools/checks/check-player-jni.py android/app/src/main/jniLibs/${{ matrix.abi }}
+        env:
+          ABI: ${{ matrix.abi }}
+        run: python3 tools/checks/check-player-jni.py "android/app/src/main/jniLibs/${ABI}"
 
       - name: 校验 TLS 真的编进去了
+        env:
+          ABI: ${{ matrix.abi }}
         run: |
-          abi="${{ matrix.abi }}"
+          abi="${ABI}"
           fmt="android/app/src/main/jniLibs/$abi/libavformat.so"
           mpv="android/app/src/main/jniLibs/$abi/libmpv.so"
           [ -f "$fmt" ] || { echo "没有 libavformat.so"; exit 1; }
@@ -167,7 +186,7 @@ jobs:
       # 失败时把关键日志作为 artifact 传上来，方便排查。
       - name: 上传构建日志（失败时）
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-logs-${{ matrix.abi }}
           path: |
@@ -176,7 +195,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: 上传 ${{ matrix.abi }} 产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: jniLibs-${{ matrix.abi }}
           path: android/app/src/main/jniLibs/${{ matrix.abi }}/
@@ -185,12 +204,17 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     if: always() && needs.build.result == 'success'
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: 汇总产物
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: jniLibs-*
           path: _libs
@@ -219,9 +243,10 @@ jobs:
       - name: 发布到滚动 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           TAG="native-libs"
           NOTES="libmpv + ffmpeg（带 OpenSSL）的 Android 预编译产物。由 native-build 工作流自动生成。"
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" jniLibs-*.tgz --prerelease --title "Native libs (libmpv + ffmpeg + TLS)" --notes "$NOTES"
-          echo "下载地址：https://github.com/${{ github.repository }}/releases/tag/$TAG"
+          echo "下载地址：https://github.com/${REPO}/releases/tag/$TAG"

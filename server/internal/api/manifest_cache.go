@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// manifestTTL 是上游 HLS 清单的缓存时间。
+// manifestTTL 是上游 HLS 清单原文的缓存时间。
 //
 // HLS 的刷新间隔通常 2–6 秒；同一个频道多台设备同时看时，每秒都会各自
 // 去抓一次上游清单。缓存 2 秒既省上游带宽，也把 UpdateStreamHealth
@@ -19,10 +19,28 @@ import (
 // 设备标识签名。缓存改写结果等于把 A 的签名地址发给 B。
 const manifestTTL = 2 * time.Second
 
+// manifestStreamBindTTL 是「清单选中的线路」与分片之间的绑定有效期。
+//
+// 分片地址签名有效期 12 小时，但清单缓存只有 2 秒。新生成的分片地址本身
+// 带着线路 id（sid，受签名保护）；这里只给旧格式（不带 sid）的地址兜底：
+// 2 秒后仍按最近一次成功清单的线路取请求头，而不是立刻退回 BestStream。
+const manifestStreamBindTTL = time.Hour
+
+// manifestCall 是一次正在进行的上游清单抓取。
+//
+// 抓取在独立 goroutine 里用独立的超时 ctx 完成：单个客户端断开不会取消
+// 共享抓取，同频道其它等待者仍能拿到结果；槽锁也绝不在网络 I/O 期间持有。
+type manifestCall struct {
+	done     chan struct{}
+	body     []byte
+	base     *url.URL
+	streamID int64
+	err      error
+}
+
 // manifestSlot 是某个频道的清单缓存槽。
 //
-// mu 同时充当 single-flight：同一频道并发请求里只有第一个真正去抓上游，
-// 其余的等它抓完直接读缓存。
+// mu 只保护字段与 inflight 登记，不跨任何网络请求持有。
 type manifestSlot struct {
 	mu sync.Mutex
 
@@ -30,6 +48,13 @@ type manifestSlot struct {
 	base     *url.URL
 	streamID int64
 	at       time.Time
+
+	boundStreamID int64
+	boundAt       time.Time
+
+	// inflight 按「请求指定的线路 id」分键：sid=0 的自动请求共享一次抓取，
+	// 明确切了线路的请求不被自动请求的结果顶掉。
+	inflight map[int64]*manifestCall
 }
 
 // fresh 调用方必须持有 mu。
@@ -58,7 +83,7 @@ func (a *API) manifestSlotFor(channelID int64) *manifestSlot {
 		cutoff := time.Now().Add(-10 * time.Minute)
 		for id, s := range a.manSlots {
 			s.mu.Lock()
-			stale := s.at.Before(cutoff)
+			stale := s.at.Before(cutoff) && len(s.inflight) == 0
 			s.mu.Unlock()
 			if stale {
 				delete(a.manSlots, id)
@@ -74,10 +99,6 @@ func (a *API) manifestSlotFor(channelID int64) *manifestSlot {
 }
 
 // cachedManifestStream 返回最近一次成功拉取清单时选中的线路。
-//
-// 分片签名里没有线路信息（签名格式不能为了这个改），但分片必须带
-// **同一条线路**的请求头：要求 Referer 的源会在分片这一步 403，
-// 表现是清单能取到、画面却一片黑。
 func (a *API) cachedManifestStream(channelID int64) (int64, bool) {
 	a.manMu.Lock()
 	slot, ok := a.manSlots[channelID]
@@ -85,12 +106,16 @@ func (a *API) cachedManifestStream(channelID int64) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
+	now := time.Now()
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
-	if !slot.fresh(time.Now()) {
-		return 0, false
+	if slot.fresh(now) {
+		return slot.streamID, true
 	}
-	return slot.streamID, true
+	if slot.boundStreamID > 0 && now.Sub(slot.boundAt) <= manifestStreamBindTTL {
+		return slot.boundStreamID, true
+	}
+	return 0, false
 }
 
 // writeManifest 把缓存的清单原文改写成经过本服务代理的地址。
@@ -109,7 +134,7 @@ func (a *API) writeManifest(w http.ResponseWriter, m manifestSnapshot, channelID
 		}
 		if strings.HasPrefix(trimmed, "#") {
 			// 处理 #EXT-X-KEY / #EXT-X-MAP 里的 URI
-			out = append(out, rewriteURIAttr(trimmed, base, a, channelID, dk))
+			out = append(out, rewriteURIAttrForStream(trimmed, base, a, channelID, dk, m.streamID, 0))
 			continue
 		}
 		// 分片或子清单
@@ -118,7 +143,7 @@ func (a *API) writeManifest(w http.ResponseWriter, m manifestSnapshot, channelID
 			out = append(out, line)
 			continue
 		}
-		out = append(out, a.segmentURL(u.String(), channelID, dk))
+		out = append(out, a.segmentURLForStream(u.String(), channelID, dk, m.streamID, 0, maxManifestDepth))
 	}
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "no-cache")

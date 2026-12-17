@@ -33,6 +33,14 @@ final class VLCControl: ObservableObject {
         #endif
     }
 
+    /// 停止并释放当前播放器关联（切台/销毁时调用，避免旧流残留出声）。
+    func stop() {
+        #if canImport(MobileVLCKit)
+        guard let p = player as? VLCMediaPlayer else { return }
+        p.stop()
+        #endif
+    }
+
     func setMuted(_ muted: Bool) {
         #if canImport(MobileVLCKit)
         guard let p = player as? VLCMediaPlayer else { return }
@@ -112,6 +120,7 @@ struct VLCPlayerView: UIViewRepresentable {
 
         player.media = buildMedia()
         context.coordinator.currentURL = url
+        context.coordinator.currentConfig = configKey
         context.coordinator.player = player
         context.coordinator.onState = onState
         // 控制条要能操作这个播放器
@@ -179,45 +188,46 @@ struct VLCPlayerView: UIViewRepresentable {
     /// **不会**重新走 makeUIView。以前这里是空实现，于是 url 变了
     /// 播放器还在放旧流（或首帧之后再也不出画面）——
     /// 用户看到的就是「点频道换台黑屏、没有任何提示」。
+    /// 影响 buildMedia() 结果的全部参数指纹。任何一项变化都必须重建 media。
+    private var configKey: String {
+        let hdrs = headers.keys.sorted().map { "\($0)=\(headers[$0] ?? "")" }.joined(separator: ";")
+        return "\(decodeMode)|\(bufferMs)|\(liveDelayMs)|\(userAgent)|\(hdrs)"
+    }
+
     func updateUIView(_ uiView: UIView, context: Context) {
         #if canImport(MobileVLCKit)
         if let p = context.coordinator.player as? VLCMediaPlayer {
             // VLCKit 的 videoAspectRatio 是 C 字符串（char *），不是 Swift String，
             // 必须转成 UnsafeMutablePointer<CChar>；传 nil 表示"跟随源"。
+            // 每次赋值 new 一个 strdup 而不 free 旧指针会持续泄漏；由 coordinator
+            // 统一持有/释放，并先置 nil 再 free，避免 libVLC 引用已释放内存。
             switch aspect {
-            case "16:9": p.videoAspectRatio = strdup("16:9")
-            case "4:3": p.videoAspectRatio = strdup("4:3")
+            case "16:9": context.coordinator.setAspect(p, "16:9")
+            case "4:3": context.coordinator.setAspect(p, "4:3")
             case "fill":
-                // 拉伸铺满：libVLC 只有「显示比例」一个入口，没有 Android 的
-                // ScaleType.SURFACE_FILL。把显示比例设成**容器**自己的比例，
-                // 等价于拉满容器（画面按容器比例拉伸）。
-                // 注意：容器尺寸在这里取的是当前 bounds；转屏会重走 updateUIView
-                // （sizeClass 变化 → 外层 body 重算），所以不会长期停在旧比例。
                 let b = uiView.bounds.size
                 if b.width >= 2, b.height >= 2 {
-                    p.videoAspectRatio = strdup(String(format: "%.0f:%.0f", b.width, b.height))
+                    context.coordinator.setAspect(p, String(format: "%.0f:%.0f", b.width, b.height))
                 } else {
-                    p.videoAspectRatio = nil
+                    context.coordinator.setAspect(p, nil)
                 }
             default:
-                // auto / zoom：VLCKit 3.5 没有暴露裁剪几何（Android 的
-                // ScaleType.SURFACE_ZOOM 用不上），「裁切铺满」在这条路只能是
-                // 按源比例适配。AVPlayer 那条路支持完整的裁切铺满。
-                p.videoAspectRatio = nil
+                // auto / zoom：VLCKit 3.5 没有暴露裁剪几何，按源比例适配。
+                context.coordinator.setAspect(p, nil)
             }
         }
         #endif
-        // 解码方式是在 buildMedia() 里烘进 media 的选项（--avcodec-hw=any/none），
-        // 改它必须重建 media。这里以前只看 URL，于是"设置里切硬解/软解"永远不生效，
-        // 得换台才会变——和 Android 端当初那个 bug 一样。
-        let decodeChanged = context.coordinator.currentDecode != decodeMode
-        guard context.coordinator.currentURL != url || decodeChanged else { return }
+        // 解码/缓冲/延迟/UA/headers 都烘进 media，任意一项变化都要重建。
+        // currentConfig 在 makeUIView 中已初始化，首次 update 不会无谓重建。
+        let newConfig = configKey
+        guard context.coordinator.currentURL != url
+                || context.coordinator.currentConfig != newConfig else { return }
         context.coordinator.currentURL = url
-        context.coordinator.currentDecode = decodeMode
+        context.coordinator.currentConfig = newConfig
         guard let player = context.coordinator.player else { return }
         player.stop()
         player.media = buildMedia()
-        if autoplay { player.play() }
+        if autoplay && !player.isPlaying { player.play() }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -225,6 +235,7 @@ struct VLCPlayerView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
         coordinator.player?.stop()
         coordinator.player?.drawable = nil
+        coordinator.releaseAspect()
         NotificationCenter.default.removeObserver(coordinator)
     }
 
@@ -233,8 +244,36 @@ struct VLCPlayerView: UIViewRepresentable {
         var onState: ((VLCPlaybackState) -> Void)?
         /// 当前已加载的 URL。updateUIView 靠它判断是否需要换台重建 media。
         var currentURL: URL?
-        /// 当前 media 用的解码方式。改解码要重建 media，只有 URL 变才重建是不够的。
-        var currentDecode: String = ""
+        /// 当前 media 的参数指纹（解码/缓冲/延迟/UA/headers）。
+        var currentConfig: String = ""
+        /// 交给 VLCKit 的 C 字符串比例，持有所有权并在替换/销毁时 free。
+        private var aspectPointer: UnsafeMutablePointer<CChar>?
+        /// 上次设置的比例字符串：比例没变时不重复 strdup/free。
+        private var lastAspect: String?
+
+        func setAspect(_ player: VLCMediaPlayer, _ ratio: String?) {
+            let normalized = (ratio?.isEmpty == false) ? ratio : nil
+            if normalized == lastAspect { return }
+            lastAspect = normalized
+            // 先断开旧指针引用，再释放，避免 libVLC 访问已释放内存。
+            player.videoAspectRatio = nil
+            if let old = aspectPointer {
+                free(old)
+                aspectPointer = nil
+            }
+            guard let ratio = normalized else { return }
+            guard let ptr = strdup(ratio) else { return }
+            aspectPointer = ptr
+            player.videoAspectRatio = ptr
+        }
+
+        func releaseAspect() {
+            if let old = aspectPointer {
+                free(old)
+                aspectPointer = nil
+            }
+            lastAspect = nil
+        }
 
         @objc func stateChanged(_ note: Notification) {
             guard let player = player else { return }
@@ -251,6 +290,10 @@ struct VLCPlayerView: UIViewRepresentable {
             default:
                 onState?(.buffering)
             }
+        }
+
+        deinit {
+            releaseAspect()
         }
     }
 

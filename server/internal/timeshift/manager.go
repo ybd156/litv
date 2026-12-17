@@ -25,7 +25,7 @@ type Manager struct {
 	enabled bool
 
 	mu    sync.Mutex
-	rings map[int64]*Ring
+	rings map[int64]*ringEntry
 
 	stopOnce sync.Once
 	stop     chan struct{}
@@ -37,7 +37,7 @@ func NewManager(dir string, enabled bool, opt Options) *Manager {
 		dir:     dir,
 		opt:     opt,
 		enabled: enabled,
-		rings:   make(map[int64]*Ring),
+		rings:   make(map[int64]*ringEntry),
 		stop:    make(chan struct{}),
 	}
 	if m.Enabled() {
@@ -47,6 +47,20 @@ func NewManager(dir string, enabled bool, opt Options) *Manager {
 		go m.reapLoop()
 	}
 	return m
+}
+
+// ringEntry 是带引用计数的 Ring 登记项。
+//
+// 为什么需要引用计数：reap 从表里摘掉空闲 Ring 后会 Cleanup（关闭句柄、
+// 删除切片）。若此时正好有 Write / Open / Span 已经拿到 *Ring 还没用完，
+// 旧实现会把正在使用的 Ring 直接关掉/删文件（新 Ring 随后在同名目录重建，
+// 形成「刚创建就被清」或「写入报已关闭」的竞态）。
+// 现在 reap 只标记 dead 并移出表，最后一个使用者 release 时才真正 Cleanup。
+type ringEntry struct {
+	r       *Ring
+	refs    int
+	dead    bool
+	cleaned bool
 }
 
 // idleReapAfter 是时移缓冲的空闲回收阈值。
@@ -72,10 +86,14 @@ func (m *Manager) reapLoop() {
 func (m *Manager) reap(now time.Time) {
 	m.mu.Lock()
 	var dead []*Ring
-	for id, r := range m.rings {
-		if now.Sub(r.LastUsed()) > idleReapAfter {
+	for id, e := range m.rings {
+		if now.Sub(e.r.LastUsed()) > idleReapAfter {
 			delete(m.rings, id)
-			dead = append(dead, r)
+			e.dead = true
+			if e.refs == 0 && !e.cleaned {
+				e.cleaned = true
+				dead = append(dead, e.r)
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -102,10 +120,12 @@ func (m *Manager) Write(channelID int64, p []byte) {
 	if !m.Enabled() {
 		return
 	}
-	r := m.ring(channelID)
-	if r == nil {
+	e, release := m.acquire(channelID)
+	if e == nil {
 		return
 	}
+	defer release()
+	r := e.r
 	start := time.Now()
 	n, err := r.Write(p)
 	// 单次写盘明显变慢：说明磁盘（或 NAS 的共享目录）在拖后腿。
@@ -128,11 +148,13 @@ const slowWriteThreshold = 200 * time.Millisecond
 // slowWriteWarnAt 上一次打印「写盘变慢」的 Unix 秒（全局限频，不用 map 计数）。
 var slowWriteWarnAt atomic.Int64
 
-func (m *Manager) ring(channelID int64) *Ring {
+// acquire 取一个带引用的 Ring；调用方用完必须调用 release。
+func (m *Manager) acquire(channelID int64) (*ringEntry, func()) {
 	m.mu.Lock()
-	if r, ok := m.rings[channelID]; ok {
+	if e, ok := m.rings[channelID]; ok {
+		e.refs++
 		m.mu.Unlock()
-		return r
+		return e, func() { m.release(channelID, e) }
 	}
 	m.mu.Unlock()
 
@@ -141,27 +163,54 @@ func (m *Manager) ring(channelID int64) *Ring {
 	r, err := NewRing(channelID, dir, m.opt)
 	if err != nil {
 		slog.Warn("创建时移缓冲失败", "channel", channelID, "err", err)
-		return nil
+		return nil, func() {}
 	}
 
 	m.mu.Lock()
 	if exist, ok := m.rings[channelID]; ok {
+		exist.refs++
 		m.mu.Unlock()
 		r.Close()
-		return exist
+		return exist, func() { m.release(channelID, exist) }
 	}
-	m.rings[channelID] = r
+	e := &ringEntry{r: r, refs: 1}
+	m.rings[channelID] = e
 	m.mu.Unlock()
-	return r
+	return e, func() { m.release(channelID, e) }
+}
+
+func (m *Manager) release(channelID int64, e *ringEntry) {
+	var clean *Ring
+	m.mu.Lock()
+	e.refs--
+	if e.dead && e.refs == 0 && !e.cleaned {
+		e.cleaned = true
+		clean = e.r
+	}
+	m.mu.Unlock()
+	if clean != nil {
+		clean.Cleanup()
+	}
+}
+
+// ring 保留给包内测试/诊断使用：返回当前 Ring（不加长期引用）。
+func (m *Manager) ring(channelID int64) *Ring {
+	e, release := m.acquire(channelID)
+	if e == nil {
+		return nil
+	}
+	release()
+	return e.r
 }
 
 // Open 打开某频道「距今 back 秒」的回看流。
 func (m *Manager) Open(channelID int64, backSeconds int) (*Reader, error) {
-	r := m.ring(channelID)
-	if r == nil {
+	e, release := m.acquire(channelID)
+	if e == nil {
 		return nil, errNotAvailable
 	}
-	return r.Open(backSeconds)
+	defer release()
+	return e.r.Open(backSeconds)
 }
 
 // SpanSeconds 返回某频道当前可回看多久。
@@ -169,13 +218,12 @@ func (m *Manager) SpanSeconds(channelID int64) int {
 	if !m.Enabled() {
 		return 0
 	}
-	m.mu.Lock()
-	r, ok := m.rings[channelID]
-	m.mu.Unlock()
-	if !ok {
+	e, release := m.acquire(channelID)
+	if e == nil {
 		return 0
 	}
-	return r.SpanSeconds()
+	defer release()
+	return e.r.SpanSeconds()
 }
 
 // Close 关闭全部缓冲（服务退出时）。
@@ -186,10 +234,14 @@ func (m *Manager) Close() {
 	m.stopOnce.Do(func() { close(m.stop) })
 	m.mu.Lock()
 	rings := make([]*Ring, 0, len(m.rings))
-	for _, r := range m.rings {
-		rings = append(rings, r)
+	for _, e := range m.rings {
+		e.dead = true
+		if e.refs == 0 && !e.cleaned {
+			e.cleaned = true
+			rings = append(rings, e.r)
+		}
 	}
-	m.rings = map[int64]*Ring{}
+	m.rings = map[int64]*ringEntry{}
 	m.mu.Unlock()
 	for _, r := range rings {
 		r.Close()

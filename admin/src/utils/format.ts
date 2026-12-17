@@ -9,27 +9,36 @@
  * 界面上就会显示「57 年前」——设备最后心跳、源上次拉取、EPG 上次刷新全中招。
  *
  * 判定方式：现代毫秒时间戳都是 1e12 量级（2001 年后），
- * 而秒时间戳到 33658 年才会到 1e12。所以 < 1e12 一律按秒处理。
+ * 而秒时间戳到 33658 年才会到 1e12。所以正数里 < 1e12 一律按秒处理。
+ *
+ * 边界约定（配 tests/format.test.ts）：
+ *   - 0 / 空串 / null / undefined / NaN / Infinity / 负数 → null（未设置或非法）；
+ *   - 正小数 / 纯数字串（含 "1700000000.5"）→ 按数值走同一套秒 / 毫秒判定；
+ *   - 小整数（如 1）按历史约定视为 Unix 秒（= 1970-01-01T00:00:01Z），不当作 1 毫秒；
+ *   - 非纯数字字符串按 ISO/日期串解析，非法日期返回 null。
  */
-function toDate(v?: string | number | Date | null): Date | null {
+function fromEpoch(n: number): Date | null {
+  if (!Number.isFinite(n) || n <= 0) return null
+  const ms = n < 1e12 ? n * 1000 : n
+  if (!Number.isFinite(ms)) return null
+  const d = new Date(ms)
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
+export function toDate(v?: string | number | Date | null): Date | null {
   if (v === 0 || v === '0' || v === null || v === undefined || v === '') return null
   if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v
 
-  if (typeof v === 'number') {
-    const ms = v < 1e12 ? v * 1000 : v
-    const d = new Date(ms)
-    return Number.isNaN(d.getTime()) ? null : d
+  if (typeof v === 'number') return fromEpoch(v)
+
+  const s = v.trim()
+  if (!s) return null
+  // 纯数字 / 小数串（服务端可能把 int64 序列化成字符串，或带小数秒）
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(s)) {
+    return fromEpoch(Number(s))
   }
 
-  // 纯数字字符串也按同样的规则（服务端可能把 int64 序列化成字符串）
-  if (/^\d+$/.test(v)) {
-    const n = Number(v)
-    if (!n) return null
-    const d = new Date(n < 1e12 ? n * 1000 : n)
-    return Number.isNaN(d.getTime()) ? null : d
-  }
-
-  const d = new Date(v)
+  const d = new Date(s)
   return Number.isNaN(d.getTime()) ? null : d
 }
 
@@ -55,6 +64,30 @@ export function fmtDateTime(v?: string | number | Date | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(
     d.getMinutes(),
   )}`
+}
+
+/** 日志用的本地时刻 HH:mm:ss（与界面展示时区一致） */
+export function fmtClock(v?: string | number | Date | null): string {
+  const d = toDate(v)
+  if (!d) return '—'
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+/**
+ * 带显式时区偏移的 ISO 8601（导出日志用）：形如 2026-12-17T17:02:35+08:00。
+ * 界面展示用本机时区，导出也写同一时区并带偏移，避免 `toISOString()`（UTC）
+ * 与界面差 8 小时造成「导出时间和屏幕对不上」。
+ */
+export function fmtIsoLocal(v?: string | number | Date | null): string {
+  const d = toDate(v)
+  if (!d) return ''
+  const off = -d.getTimezoneOffset()
+  const sign = off >= 0 ? '+' : '-'
+  const abs = Math.abs(off)
+  const zone = `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(
+    d.getMinutes(),
+  )}:${pad(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, '0')}${zone}`
 }
 
 /** 「多久没更新了」这种口径，比 last_fetch_at 好懂 */

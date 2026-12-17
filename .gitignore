@@ -145,3 +145,7 @@ _artifacts/
 _rotate_probe*/
 _probe*/
 .build/
+
+# fnpack 下载缓存（build.sh 已改到 XDG 缓存目录；这里兜底防旧脚本落进仓库被误提交）
+packaging/fnos/tools/fnpack
+tools/fnpack

@@ -43,7 +43,11 @@ struct PlayerLiveEpgPanel: View {
                                 .foregroundColor(epgDay == d
                                                  ? Color(red: 0.176, green: 0.831, blue: 0.749)
                                                  : .gray)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("\(dayLabel(d))节目单")
+                        .accessibilityAddTraits(epgDay == d ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, 20)
@@ -75,10 +79,10 @@ struct PlayerLiveEpgPanel: View {
                                     .font(.caption)
                                     .frame(width: 44, alignment: .leading)
                                 Text(p.title)
-                                    .foregroundColor(p.isNow ? .green : .primary)
+                                    .foregroundColor(p.isNow ? Color(red: 0.176, green: 0.831, blue: 0.749) : .primary)
+                                    .fontWeight(p.isNow ? .semibold : .regular)
                                 Spacer()
-                                // 已经播完的节目给一个「回看」入口。
-                                // 安卓从节目单行就能直接回看，iOS 之前只能点顶栏整台时移。
+                                // 已播完的节目给一个「时移回看」入口（播出的是时移缓冲，不是录制）。
                                 if p.endAt <= Int64(Date().timeIntervalSince1970) {
                                     Button {
                                         Task { await onReplay(p) }
@@ -86,8 +90,11 @@ struct PlayerLiveEpgPanel: View {
                                         Text("回看")
                                             .font(.caption2)
                                             .foregroundColor(Color(red: 0.176, green: 0.831, blue: 0.749))
+                                            .frame(minWidth: 44, minHeight: 36)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel("回看 \(p.title)")
                                 }
                             }
                             .padding(.horizontal, 16)
@@ -113,7 +120,7 @@ struct PlayerEpgSheet: View {
     let onAddRecording: (EpgProgram) async -> Void
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             VStack(spacing: 0) {
                 // 按天切换。IPTV 的节目单一般只给前后几天，
                 // 所以这里不限范围，拉不到就是空列表。
@@ -127,7 +134,11 @@ struct PlayerEpgSheet: View {
                                     .foregroundColor(epgDay == d
                                                      ? Color(red: 0.176, green: 0.831, blue: 0.749)
                                                      : .gray)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
+                            .accessibilityLabel("\(dayLabel(d))节目单")
+                            .accessibilityAddTraits(epgDay == d ? .isSelected : [])
                         }
                     }
                     .padding(.horizontal, 20)
@@ -149,7 +160,8 @@ struct PlayerEpgSheet: View {
                             .font(.caption)
                             .frame(width: 44, alignment: .leading)
                         Text(p.title)
-                            .foregroundColor(p.isNow ? .green : .primary)
+                            .foregroundColor(p.isNow ? Color(red: 0.176, green: 0.831, blue: 0.749) : .primary)
+                            .fontWeight(p.isNow ? .semibold : .regular)
                         Spacer()
                     }
                     .contentShape(Rectangle())
@@ -173,9 +185,10 @@ struct PlayerEpgSheet: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("关闭") { showEpg = false }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityLabel("关闭节目单")
                 }
             }
         }
-        .navigationViewStyle(.stack)
     }
 }

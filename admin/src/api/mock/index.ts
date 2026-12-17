@@ -31,24 +31,6 @@ function params(): URLSearchParams {
   return new URLSearchParams(location.search.replace(/^\?/, ''))
 }
 
-export function mockEnabled(): boolean {
-  const mockBuild = typeof __MOCK_MODE__ !== 'undefined' && __MOCK_MODE__
-  if (!import.meta.env.DEV && !mockBuild) return false
-
-  // 只有开发服务器允许用地址栏切换；显式 mock 构建始终使用假数据。
-  if (import.meta.env.DEV) {
-    const q = params().get('mock')
-    if (q === '1' || q === 'true' || q === 'unauth') return true
-    if (q === '0' || q === 'false') return false
-  }
-  if (mockBuild) return true
-
-  const flag = import.meta.env.VITE_MOCK
-  if (flag === '1' || flag === 'true') return true
-  if (flag === '0' || flag === 'false') return false
-  return typeof __MOCK_MODE__ !== 'undefined' && __MOCK_MODE__
-}
-
 function mockUnauthorized(): boolean {
   return params().get('mock') === 'unauth'
 }

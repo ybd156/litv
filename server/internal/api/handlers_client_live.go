@@ -202,16 +202,61 @@ func (a *API) liveManifest(w http.ResponseWriter, r *http.Request) {
 	// 同一频道的并发请求合并成一次上游抓取。
 	// 多台设备同时看同一个台时，以前每个客户端每 2–6 秒各抓一次清单，
 	// 既压上游，也把 UpdateStreamHealth 变成高频写库。
+	//
+	// 槽锁只保护登记/读取缓存，不跨网络 I/O 持有；真正的抓取在独立
+	// goroutine 里用独立超时 ctx 运行，请求断开不会取消共享抓取。
 	slot := a.manifestSlotFor(id)
 	slot.mu.Lock()
-	defer slot.mu.Unlock()
 	// 命中条件里带上 sid：用户手动切了线路时不能用别的线路的缓存，
 	// 否则「切了等于没切」——清单里的分片地址还是旧线路的。
 	// sid=0（没指定）时按频道复用，这才是多设备同时看的主路径。
 	if slot.fresh(time.Now()) && (sid == 0 || slot.streamID == sid) {
-		a.writeManifest(w, manifestSnapshot{body: slot.body, base: slot.base, streamID: slot.streamID}, id, dk)
+		snap := manifestSnapshot{body: slot.body, base: slot.base, streamID: slot.streamID}
+		slot.mu.Unlock()
+		a.writeManifest(w, snap, id, dk)
 		return
 	}
+	if slot.inflight == nil {
+		slot.inflight = make(map[int64]*manifestCall)
+	}
+	key := sid
+	call, found := slot.inflight[key]
+	leader := !found
+	if leader {
+		call = &manifestCall{done: make(chan struct{})}
+		slot.inflight[key] = call
+	}
+	slot.mu.Unlock()
+
+	if leader {
+		go a.runManifestFetch(slot, key, id, streams, call)
+	}
+
+	select {
+	case <-call.done:
+	case <-r.Context().Done():
+		return
+	}
+	if call.body == nil {
+		msg := "拉取清单失败"
+		if call.err != nil {
+			msg += ": " + call.err.Error()
+		}
+		slog.Warn("manifest 失败", "channel", id, "err", msg)
+		fail(w, http.StatusBadGateway, 4001, msg)
+		return
+	}
+	a.writeManifest(w, manifestSnapshot{body: call.body, base: call.base, streamID: call.streamID}, id, dk)
+}
+
+// runManifestFetch 在槽锁之外抓取上游清单并回填缓存。
+//
+// 使用后台超时 ctx：单个请求取消（客户端切台/断网）不会把同频道其它
+// 设备正在等的结果一起取消。抓取完成后通过 close(call.done) 广播。
+func (a *API) runManifestFetch(slot *manifestSlot, key, channelID int64, streams []store.Stream, call *manifestCall) {
+	// 总预算要能覆盖逐条尝试的 15 秒超时；单条仍保持 15 秒。
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
 
 	var (
 		res     *fetch.Result
@@ -224,46 +269,69 @@ func (a *API) liveManifest(w http.ResponseWriter, r *http.Request) {
 			lastErr = fmt.Errorf("不是 HLS 线路")
 			continue
 		}
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
 		// 单条线路等 15 秒：源站冷请求有时要 8-10 秒，给太短会误判成死线路。
-		// 等满默认的 20 秒就没时间试下一条了。
-		cctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		cctx, ccancel := context.WithTimeout(ctx, 15*time.Second)
 		opt := fetch.DefaultOptions()
 		// R09：整条线路的请求头都要带上，不只是 UA。
 		// 只在 UA=X 且 Referer=Y 时才给流的源，缺任何一条都是 403。
-		opt.Headers = a.streamHeaders(id, cand)
+		opt.Headers = a.streamHeaders(channelID, cand)
 		if ua := cand.UserAgent(); ua != "" {
 			opt.UserAgent = ua
 		} else if a.conf().Stream.UserAgent != "" {
 			opt.UserAgent = a.conf().Stream.UserAgent
 		}
 		got, ferr := fetch.Get(cctx, cand.URL, opt)
-		cancel()
+		ccancel()
 		if ferr != nil {
 			lastErr = ferr
-			// 记一笔不健康，让 BestStream 下次把它排后面
-			_ = a.st.UpdateStreamHealth(r.Context(), cand.ID, -1, 0)
+			// 记一笔不健康，让 BestStream 下次把它排后面。
+			// 健康写库也用独立短超时，不跟随任何单个请求的生命周期。
+			hctx, hcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = a.st.UpdateStreamHealth(hctx, cand.ID, -1, 0)
+			hcancel()
 			continue
 		}
 		res, st = got, cand
-		_ = a.st.UpdateStreamHealth(r.Context(), cand.ID, 1, int(got.ElapsedMs))
+		hctx, hcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = a.st.UpdateStreamHealth(hctx, cand.ID, 1, int(got.ElapsedMs))
+		hcancel()
 		break
 	}
-	if res == nil || st == nil {
-		msg := "拉取清单失败"
-		if lastErr != nil {
-			msg += ": " + lastErr.Error()
+
+	if res != nil && st != nil {
+		base, _ := url.Parse(res.FinalURL)
+		slog.Info("manifest 成功", "channel", channelID, "stream", st.ID, "size", len(res.Body))
+		now := time.Now()
+		slot.mu.Lock()
+		slot.body = res.Body
+		slot.base = base
+		slot.streamID = st.ID
+		slot.at = now
+		slot.boundStreamID = st.ID
+		slot.boundAt = now
+		if slot.inflight[key] == call {
+			delete(slot.inflight, key)
 		}
-		slog.Warn("manifest 失败", "channel", id, "err", msg)
-		fail(w, http.StatusBadGateway, 4001, msg)
+		slot.mu.Unlock()
+		call.body, call.base, call.streamID = res.Body, base, st.ID
+		close(call.done)
 		return
 	}
-	slog.Info("manifest 成功", "channel", id, "stream", st.ID, "size", len(res.Body))
-	base, _ := url.Parse(res.FinalURL)
-	slot.body = res.Body
-	slot.base = base
-	slot.streamID = st.ID
-	slot.at = time.Now()
-	a.writeManifest(w, manifestSnapshot{body: res.Body, base: base, streamID: st.ID}, id, dk)
+
+	slot.mu.Lock()
+	if slot.inflight[key] == call {
+		delete(slot.inflight, key)
+	}
+	slot.mu.Unlock()
+	call.err = lastErr
+	if call.err == nil {
+		call.err = fmt.Errorf("没有可用的 HLS 线路")
+	}
+	close(call.done)
 }
 
 // liveSegment 代理 HLS 分片（含子清单）。
@@ -284,6 +352,22 @@ func (a *API) liveSegment(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, 1001, "缺少分片地址")
 		return
 	}
+	// 递归深度在入口就校验：超限直接 400，不发起任何上游请求。
+	depth := 1
+	if raw := r.URL.Query().Get("depth"); raw != "" {
+		d, derr := strconv.Atoi(raw)
+		if derr != nil || d < 0 {
+			fail(w, http.StatusBadRequest, 1001, "非法的嵌套深度")
+			return
+		}
+		if d > 0 {
+			depth = d
+		}
+	}
+	if depth > maxManifestDepth {
+		fail(w, http.StatusBadRequest, 1001, "清单嵌套层级超出上限")
+		return
+	}
 	// 防 SSRF：只允许 http/https
 	pu, err := url.Parse(target)
 	if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") {
@@ -294,13 +378,19 @@ func (a *API) liveSegment(w http.ResponseWriter, r *http.Request) {
 	// R04：校验分片签名，它绑定了「用途 + 频道 + 目标地址 + 到期 + 设备」。
 	// 改 u / 换频道 / 换设备 / 改到期 任一都会失败。
 	exp, _ := strconv.ParseInt(r.URL.Query().Get("exp"), 10, 64)
-	if err := a.signer.VerifySegment(id, target, exp, dk, r.URL.Query().Get("sig")); err != nil {
+	var boundSID int64
+	if raw := r.URL.Query().Get("sid"); raw != "" {
+		v, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil || v <= 0 {
+			fail(w, http.StatusBadRequest, 1001, "非法的线路标识")
+			return
+		}
+		boundSID = v
+	}
+	if err := a.signer.VerifySegmentStream(id, boundSID, target, exp, dk, r.URL.Query().Get("sig")); err != nil {
 		fail(w, http.StatusForbidden, 2002, "分片地址无效或已过期")
 		return
 	}
-	// 分片签名不携带线路信息（签名格式不能为此改），
-	// 所以优先用「刚给这台设备发清单时选中的线路」。
-	// 缓存过期再回落到最佳线路。
 
 	// 这单请求是要打到 LAN 的话，留一条审计痕迹（按频道 + 时间窗去重）。
 	// 解析失败不是错误：审计是附加信息，不能因为它让播放失败。
@@ -317,8 +407,14 @@ func (a *API) liveSegment(w http.ResponseWriter, r *http.Request) {
 	// 不只是清单请求；只带 UA 时，要求 Referer 的源会在分片这一步 403，
 	// 表现是清单能取到、画面却一片黑。
 	// R13：用清单选中的线路取头，保证与清单请求是同一条线路的配置。
+	// 新地址的线路 id 在签名里（boundSID），不再受 2 秒清单缓存影响；
+	// 旧地址没有 sid，退回最近清单记录的线路。
 	var boundStream *store.Stream
-	if cachedSID, okc := a.cachedManifestStream(id); okc {
+	if boundSID > 0 {
+		if st, serr := a.streamForPlay(r.Context(), id, boundSID); serr == nil {
+			boundStream = st
+		}
+	} else if cachedSID, okc := a.cachedManifestStream(id); okc {
 		if st, serr := a.streamForPlay(r.Context(), id, cachedSID); serr == nil {
 			boundStream = st
 		}
@@ -376,22 +472,16 @@ func (a *API) liveSegment(w http.ResponseWriter, r *http.Request) {
 
 		// 递归深度限制：清单可以嵌套，但不能无限嵌套。
 		// 恶意或损坏的源可以构造 A->B->A 的循环，把 NAS 卡在这里。
-		depth, _ := strconv.Atoi(r.URL.Query().Get("depth"))
-		if depth <= 0 {
-			depth = 1
-		}
-		const maxDepth = 4
-
 		lines := strings.Split(string(body), "\n")
 		out := make([]string, 0, len(lines))
 		for _, line := range lines {
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-				out = append(out, rewriteURIAttrDepth(trimmed, base, a, id, dk, depth))
+				out = append(out, rewriteURIAttrForStream(trimmed, base, a, id, dk, boundSID, depth))
 				continue
 			}
 			if u, uerr := base.Parse(trimmed); uerr == nil {
-				out = append(out, a.segmentURLDepth(u.String(), id, dk, depth+1, maxDepth))
+				out = append(out, a.segmentURLForStream(u.String(), id, dk, boundSID, depth+1, maxManifestDepth))
 			} else {
 				out = append(out, line)
 			}

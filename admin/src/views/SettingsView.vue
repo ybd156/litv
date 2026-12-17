@@ -9,6 +9,7 @@ import {
   NSpace,
   NSwitch,
   NTag,
+  useDialog,
 } from 'naive-ui'
 import PageHeader from '@/components/PageHeader.vue'
 import StateBlock from '@/components/StateBlock.vue'
@@ -20,14 +21,20 @@ import type { SystemConfig, SystemInfo } from '@/api/types'
 import { toErrorMessage } from '@/api/errors'
 import { toast } from '@/utils/feedback'
 import { fmtDuration } from '@/utils/format'
+import { canWrite } from '@/session'
 
 interface SettingsData {
   config: SystemConfig | null
   info: SystemInfo | null
 }
 
-const { data, loading, error, run } = useAsyncData<SettingsData>(async () => {
-  const [c, i] = await Promise.allSettled([systemApi.fetchSystemConfig(), systemApi.fetchSystemInfo()])
+const dialog = useDialog()
+
+const { data, loading, error, refreshError, run } = useAsyncData<SettingsData>(async (signal) => {
+  const [c, i] = await Promise.allSettled([
+    systemApi.fetchSystemConfig({ signal }),
+    systemApi.fetchSystemInfo({ signal }),
+  ])
   // config 是**必需**请求：拿不到就不能让人编辑。
   //
   // 以前这里是「两个都失败才报错」。于是 config 500 / info 200 时 config 为
@@ -79,8 +86,40 @@ function hydrate(): void {
 }
 
 async function save(): Promise<void> {
-  if (form.port < 1 || form.port > 65535) {
-    toast.warning('端口要在 1~65535 之间')
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，无法保存系统设置')
+    return
+  }
+  // ★ 必须同时检查类型与有限性：NInputNumber 清空后可能给 null / NaN，
+  // 而 `null < 1`、`NaN < 1` 都是 false，旧校验会放行并提交 null —— 服务端按 0 处理直接改坏配置。
+  if (
+    typeof form.port !== 'number' ||
+    !Number.isFinite(form.port) ||
+    !Number.isInteger(form.port) ||
+    form.port < 1 ||
+    form.port > 65535
+  ) {
+    toast.warning('端口必须是 1~65535 之间的整数')
+    return
+  }
+  if (
+    typeof form.max_concurrent !== 'number' ||
+    !Number.isFinite(form.max_concurrent) ||
+    !Number.isInteger(form.max_concurrent) ||
+    form.max_concurrent < 1 ||
+    form.max_concurrent > 64
+  ) {
+    toast.warning('并发上限必须是 1~64 之间的整数')
+    return
+  }
+  if (
+    typeof form.epg_refresh_hour !== 'number' ||
+    !Number.isFinite(form.epg_refresh_hour) ||
+    !Number.isInteger(form.epg_refresh_hour) ||
+    form.epg_refresh_hour < 0 ||
+    form.epg_refresh_hour > 23
+  ) {
+    toast.warning('EPG 刷新时间必须是 0~23 之间的整数')
     return
   }
   saving.value = true
@@ -129,6 +168,25 @@ async function load(): Promise<void> {
   hydrate()
 }
 
+/** 重新读取前若表单有未保存改动，先明确确认，避免误点把编辑内容冲掉。 */
+function requestReload(): void {
+  if (loading.value) return
+  if (!dirty.value || !data.value?.config) {
+    void load()
+    return
+  }
+  dialog.warning({
+    title: '放弃未保存的修改？',
+    content: '重新读取会用服务端的当前配置覆盖表单里尚未保存的改动。',
+    positiveText: '放弃并重新读取',
+    negativeText: '继续编辑',
+    maskClosable: false,
+    onPositiveClick: () => {
+      void load()
+    },
+  })
+}
+
 onMounted(() => void load())
 </script>
 
@@ -136,11 +194,17 @@ onMounted(() => void load())
   <div>
     <PageHeader title="系统设置" subtitle="服务端的基本参数、版本信息和日志。改完记得保存，部分项需要重启服务。">
       <template #actions>
-        <NButton size="small" :loading="loading" @click="load">
+        <NButton size="small" :loading="loading" @click="requestReload">
           <template #icon><Icon name="refresh" :size="15" /></template>
           重新读取
         </NButton>
-        <NButton size="small" type="primary" :loading="saving" :disabled="!dirty || !data || !data.config" @click="save">
+        <NButton
+          size="small"
+          type="primary"
+          :loading="saving"
+          :disabled="!canWrite || !dirty || !data || !data.config"
+          @click="save"
+        >
           保存配置
         </NButton>
       </template>
@@ -153,18 +217,32 @@ onMounted(() => void load())
           <NTag v-if="dirty" size="small" type="warning" :bordered="false">有改动未保存</NTag>
         </div>
 
-        <StateBlock :loading="loading && !data" :error="error" :min-height="300" @retry="load">
+        <StateBlock :loading="loading && !data" :error="error" :stale-error="refreshError" :min-height="300" @retry="load">
           <NForm label-placement="left" label-width="110" @submit.prevent>
             <NFormItem label="服务端口">
               <div class="field">
-                <NInputNumber v-model:value="form.port" :min="1" :max="65535" style="width: 160px" />
+                <NInputNumber
+                  v-model:value="form.port"
+                  :min="1"
+                  :max="65535"
+                  :precision="0"
+                  :disabled="!canWrite"
+                  style="width: 160px"
+                />
                 <span class="tip">终端 App 通过这个端口连（默认 28027）。改完要重启服务。</span>
               </div>
             </NFormItem>
 
             <NFormItem label="并发上限">
               <div class="field">
-                <NInputNumber v-model:value="form.max_concurrent" :min="1" :max="64" style="width: 160px" />
+                <NInputNumber
+                  v-model:value="form.max_concurrent"
+                  :min="1"
+                  :max="64"
+                  :precision="0"
+                  :disabled="!canWrite"
+                  style="width: 160px"
+                />
                 <span class="tip">同时能有多少路直播流。N100 这种小机器建议 4~8。</span>
               </div>
             </NFormItem>
@@ -172,7 +250,7 @@ onMounted(() => void load())
             <NFormItem label="转码">
               <div class="field">
                 <NSpace align="center" :size="10">
-                  <NSwitch v-model:value="form.transcode_enabled" />
+                  <NSwitch v-model:value="form.transcode_enabled" :disabled="!canWrite" />
                   <span class="tip">
                     {{ form.transcode_enabled ? '开着：终端解不了的源会走 ffmpeg 转码（吃 CPU）' : '关着：只做透传，最省资源（推荐）' }}
                   </span>
@@ -182,13 +260,25 @@ onMounted(() => void load())
 
             <NFormItem label="日志级别">
               <div class="field">
-                <NSelect v-model:value="form.log_level" :options="logLevelOptions" style="width: 240px" />
+                <NSelect
+                  v-model:value="form.log_level"
+                  :options="logLevelOptions"
+                  :disabled="!canWrite"
+                  style="width: 240px"
+                />
               </div>
             </NFormItem>
 
             <NFormItem label="EPG 刷新时间">
               <div class="field">
-                <NInputNumber v-model:value="form.epg_refresh_hour" :min="0" :max="23" style="width: 160px" />
+                <NInputNumber
+                  v-model:value="form.epg_refresh_hour"
+                  :min="0"
+                  :max="23"
+                  :precision="0"
+                  :disabled="!canWrite"
+                  style="width: 160px"
+                />
                 <span class="tip">每天几点自动更新节目单（0~23 点）。</span>
               </div>
             </NFormItem>
@@ -196,7 +286,7 @@ onMounted(() => void load())
             <NFormItem label="局域网访问">
               <div class="field">
                 <NSpace align="center" :size="10">
-                  <NSwitch v-model:value="form.allow_lan" />
+                  <NSwitch v-model:value="form.allow_lan" :disabled="!canWrite" />
                   <span class="tip">允许同一局域网内的终端直接访问（关掉就只能走网关）。</span>
                 </NSpace>
               </div>

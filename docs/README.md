@@ -33,6 +33,7 @@
 | [`postmortem/POSTMORTEM_2026-11-12_tv-input.md`](postmortem/POSTMORTEM_2026-11-12_tv-input.md) | 电视输入事故复盘 | 历史 |
 | [`postmortem/POSTMORTEM_2026-11-13_agent-session.md`](postmortem/POSTMORTEM_2026-11-13_agent-session.md) | 文档重写与仓库重建过程中 AI 助手做错的事 | 历史 |
 | [`security/hardening-2026-11.md`](security/hardening-2026-11.md) | 安全加固记录 | 历史 |
+| [`security/hardening-2026-12.md`](security/hardening-2026-12.md) | 当前安全控制与 2026-12 修复边界 | 现状 |
 | [`security/uninstall-callback.md`](security/uninstall-callback.md) | 卸载链路威胁模型 | 现状 |
 | [`research/01-fnos-fpk.md`](research/01-fnos-fpk.md) | fnOS fpk 规范调研 | 历史 |
 | [`research/02-stack-and-oss.md`](research/02-stack-and-oss.md) | 技术选型与 License 调研 | 历史 |

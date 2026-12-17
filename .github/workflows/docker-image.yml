@@ -8,34 +8,29 @@ name: Docker Image
 #   让用户在服务器上 `docker compose build` 既慢又容易失败；
 #   镜像在 CI 里构建、推上来之后，服务器只需 `docker compose pull`。
 #
-# 产物：
-#   ghcr.io/<owner>/<repo>:<version>   例如 ghcr.io/ybd156/litv:0.1.24
-#   ghcr.io/<owner>/<repo>:latest
-#
-# 触发：
-#   手动 workflow_dispatch（可填 version，留空取 DEFAULT_VERSION）
-#   push tag v*（取 tag 名去掉前缀的 v）
+# 产物（按事件区分）：
+#   push tag vX.Y.Z  →  ghcr.io/<owner>/<repo>:<version>  与  :latest
+#   push main / 手动 →  ghcr.io/<owner>/<repo>:edge       与  :sha-<short>
+#     （绝不在非 tag 事件上覆盖版本标签或 latest，避免 main 上的构建污染正式版本）
 #
 # 说明：
 #   - 首次推送后，镜像是 **private** 的。要在 1Panel/服务器上免登录拉取，
 #     需要到 GitHub 仓库 → Packages → 该镜像 → Package settings 改成 public。
-#   - 只构建 linux/amd64。ARM NAS（如飞牛 ARM 机型）需要再加 arm64：
-#     把 `platforms` 改成 `linux/amd64,linux/arm64` 并加 QEMU（见 README 注释），
-#     代价是构建时间从约 6 分钟涨到 25 分钟以上（npm ci 与 go build 都要模拟）。
+#   - 只构建 linux/amd64。ARM NAS（如飞牛 ARM 机型）需要再加 arm64。
 # =============================================================================
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "镜像标签（留空用 DEFAULT_VERSION，如 0.1.24）"
+        description: "仅用于构建参数/校验（x.y.z，留空用 DEFAULT_VERSION）；非 tag 事件只推 edge/sha-<short>"
         required: false
         default: ""
   push:
     tags:
       - "v*"
     # 镜像内容变了就自动重出：改了构建文件、管理台或服务端源码都算。
-    # 只改文档/客户端不触发，避免白跑。
+    # 只改文档/客户端不触发，避免白跑；非 tag 事件只推 edge/sha-<short>。
     branches:
       - main
     paths:
@@ -50,31 +45,78 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 env:
-  # 与 release.yml 的 DEFAULT_VERSION 保持一致；手动触发且留空时用它兜底。
+  # 与 release.yml / docker-compose*.yml 保持一致；tools/checks/check-versions.py 会核对。
   DEFAULT_VERSION: "0.1.24"
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   image:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - name: 取源码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: 算版本号
+      - name: 算版本号与标签
         id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          V="${{ inputs.version }}"
-          if [ -z "$V" ]; then
-            case "${GITHUB_REF}" in
-              refs/tags/v*) V="${GITHUB_REF_NAME#v}" ;;
-            esac
+          V=""
+          IS_RELEASE="false"
+          if [ "$REF_TYPE" = "tag" ]; then
+            RAW="${REF_NAME}"
+            if ! printf '%s' "$RAW" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::tag '${RAW}' 不是 vX.Y.Z 形式"
+              exit 1
+            fi
+            V="${RAW#v}"
+            IS_RELEASE="true"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            V="${INPUT_VERSION}"
+            if [ -n "$V" ] && ! printf '%s' "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::inputs.version '${V}' 不是 x.y.z 形式"
+              exit 1
+            fi
+            if [ -z "$V" ]; then V="$DEFAULT_VERSION"; fi
+          else
+            V="$DEFAULT_VERSION"
           fi
-          if [ -z "$V" ]; then V="$DEFAULT_VERSION"; fi
-          echo "image 标签：$V"
-          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if ! printf '%s' "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::解析出的版本号 '${V}' 不是 x.y.z 形式"
+            exit 1
+          fi
+          if ! printf '%s' "$DEFAULT_VERSION" | grep -Eq '^[0-9]+(\.[0-9]+){2}$'; then
+            echo "::error::DEFAULT_VERSION '${DEFAULT_VERSION}' 不是 x.y.z 形式"
+            exit 1
+          fi
+          SHORT="$(printf '%s' "$SHA" | cut -c1-7)"
+          # 非 tag 事件（main 推送 / 手动触发）只推 edge 与 sha-<short>，
+          # 绝不覆盖已发布的版本标签或 latest。
+          TAGS="$(printf '%s:edge\n%s:sha-%s' "$IMAGE" "$IMAGE" "$SHORT")"
+          if [ "$IS_RELEASE" = "true" ]; then
+            TAGS="$(printf '%s:%s\n%s:latest' "$IMAGE" "$V" "$IMAGE")"
+          fi
+          {
+            echo "version=${V}"
+            echo "is_release=${IS_RELEASE}"
+            echo "tags<<EOF"
+            echo "$TAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "构建版本：${V}（tag 发布：${IS_RELEASE}）"
 
       - name: 准备 buildx
         uses: docker/setup-buildx-action@v3
@@ -95,9 +137,7 @@ jobs:
           build-args: |
             VERSION=${{ steps.ver.outputs.version }}
             ADMIN_BASE=/
-          tags: |
-            ${{ env.IMAGE }}:${{ steps.ver.outputs.version }}
-            ${{ env.IMAGE }}:latest
+          tags: ${{ steps.ver.outputs.tags }}
           labels: |
             org.opencontainers.image.title=LITV
             org.opencontainers.image.version=${{ steps.ver.outputs.version }}
@@ -106,12 +146,25 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: 写用法摘要
+        env:
+          V: ${{ steps.ver.outputs.version }}
+          IS_RELEASE: ${{ steps.ver.outputs.is_release }}
+          IMAGE_NAME: ${{ env.IMAGE }}
         run: |
           {
             echo "### 镜像已推送"
             echo ""
+            echo "构建版本：\`${V}\`；是否为 tag 发布：\`${IS_RELEASE}\`"
+            echo ""
             echo '```'
-            echo "docker pull ${{ env.IMAGE }}:${{ steps.ver.outputs.version }}"
+            if [ "$IS_RELEASE" = "true" ]; then
+              echo "docker pull ${IMAGE_NAME}:${V}"
+              echo "docker pull ${IMAGE_NAME}:latest"
+            else
+              echo "docker pull ${IMAGE_NAME}:edge"
+              echo "docker pull ${IMAGE_NAME}:sha-$(printf '%s' "$GITHUB_SHA" | cut -c1-7)"
+              echo "# 非 tag 事件不会覆盖 ${V} 或 latest"
+            fi
             echo '```'
             echo ""
             echo "服务器上可以直接用 pull 模式启动："

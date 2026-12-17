@@ -41,6 +41,7 @@ class BindActivity : AppCompatActivity() {
     private lateinit var domainInput: EditText
     private lateinit var btnToggleHost: TextView
     private lateinit var btnScheme: TextView
+    private lateinit var cleartextWarning: TextView
     private var usingDomain = false
     /** 是否走 https。域名默认 true，IP 默认 false，可手动切 */
     private var usingHttps = true
@@ -74,6 +75,7 @@ class BindActivity : AppCompatActivity() {
         domainInput = findViewById(R.id.domainInput)
         btnToggleHost = findViewById(R.id.btnToggleHost)
         btnScheme = findViewById(R.id.btnScheme)
+        cleartextWarning = findViewById(R.id.cleartextWarning)
         codeInput = findViewById(R.id.codeInput)
         status = findViewById(R.id.status)
         bindButton = findViewById(R.id.bindButton)
@@ -106,6 +108,11 @@ class BindActivity : AppCompatActivity() {
             usingHttps = !usingHttps
             renderScheme()
         }
+        domainInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) = updateCleartextWarning()
+        })
         renderScheme()
         fillAddr(app.prefs.serverBase)
         // 如果之前填过地址，直接先把二维码亮出来——用户一眼就知道该拿手机扫
@@ -150,7 +157,17 @@ class BindActivity : AppCompatActivity() {
      * 用 DDNS 或反向代理的用户必须能填域名，所以两种模式都留着。
      */
     private fun renderScheme() {
-        btnScheme.text = "协议：" + if (usingHttps) "HTTPS" else "HTTP"
+        val plain = !usingDomain || !usingHttps
+        btnScheme.visibility = if (usingDomain) View.VISIBLE else View.GONE
+        btnScheme.text = if (plain) "协议：HTTP（明文）" else "协议：HTTPS"
+        updateCleartextWarning()
+    }
+
+    private fun updateCleartextWarning() {
+        val raw = if (usingDomain) domainInput.text?.toString()?.trim().orEmpty() else ""
+        val plain = !usingDomain || raw.startsWith("http://", ignoreCase = true) ||
+            (!raw.startsWith("https://", ignoreCase = true) && !usingHttps)
+        cleartextWarning.visibility = if (plain) View.VISIBLE else View.GONE
     }
 
     private fun setDomainMode(on: Boolean) {
@@ -181,6 +198,7 @@ class BindActivity : AppCompatActivity() {
         }
 
         if (on) domainInput.requestFocus() else ipBoxes.first().requestFocus()
+        renderScheme()
     }
 
     /** 把保存的地址（http://a.b.c.d:port 或 http://域名:port）回填到各个框。 */
@@ -193,6 +211,7 @@ class BindActivity : AppCompatActivity() {
         val m = Regex("""^(?:https?://)?([^/:]+)(?::(\d+))?""").find(base.trim())
         val host = m?.groupValues?.getOrNull(1).orEmpty()
         val port = m?.groupValues?.getOrNull(2).orEmpty().ifBlank { DEFAULT_PORT }
+        usingHttps = !base.trim().startsWith("http://", ignoreCase = true)
 
         val octets = host.split(".")
         val isIPv4 = octets.size == 4 && octets.all { (it.toIntOrNull() ?: -1) in 0..255 }
@@ -267,7 +286,12 @@ class BindActivity : AppCompatActivity() {
             return
         }
         app.prefs.serverBase = normalized
-        status.text = "正在连接 $normalized …"
+        updateCleartextWarning()
+        status.text = if (normalized.startsWith("http://")) {
+            "正在连接 $normalized（HTTP 明文）…"
+        } else {
+            "正在连接 $normalized …"
+        }
         bindButton.isEnabled = false
 
         app.api.probe(normalized) { ok, why ->

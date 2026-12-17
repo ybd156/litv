@@ -256,6 +256,11 @@ class SettingsActivity : AppCompatActivity() {
         }
         valueDevice.text = "${Build.MANUFACTURER} ${Build.MODEL}".take(22)
         valueServer.text = app.prefs.serverBase
+        val cleartext = app.prefs.serverBase.startsWith("http://", ignoreCase = true)
+        findViewById<TextView>(R.id.cleartextStatus)?.apply {
+            visibility = if (cleartext) View.VISIBLE else View.GONE
+            text = if (cleartext) getString(R.string.bind_cleartext_warning) else ""
+        }
 
         // ---- 界面 ----
         bindCycle(R.id.rowUiScale, valueUiScale, UiScaleOptions.keys, app.prefs.uiScale) { v ->

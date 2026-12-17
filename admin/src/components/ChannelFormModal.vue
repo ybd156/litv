@@ -15,6 +15,7 @@ import * as channelsApi from '@/api/modules/channels'
 import type { Channel, ChannelInput } from '@/api/types'
 import { toErrorMessage } from '@/api/errors'
 import { toast } from '@/utils/feedback'
+import { canWrite } from '@/session'
 
 const props = defineProps<{
   show: boolean
@@ -73,6 +74,10 @@ watch(
 )
 
 async function submit(): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前为只读访问，不能保存频道')
+    return
+  }
   errors.name = form.name.trim() ? '' : '频道名不能为空'
   if (errors.name) return
   saving.value = true
@@ -202,7 +207,7 @@ async function submit(): Promise<void> {
     <template #footer>
       <NSpace justify="end">
         <NButton quaternary @click="emit('update:show', false)">取消</NButton>
-        <NButton type="primary" :loading="saving" @click="submit">
+        <NButton type="primary" :loading="saving" :disabled="!canWrite" @click="submit">
           {{ isEdit ? '保存' : '添加' }}
         </NButton>
       </NSpace>

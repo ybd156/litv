@@ -20,13 +20,25 @@ services:
     container_name: litv
     restart: unless-stopped
     ports:
-      # 只给 1Panel 的 OpenResty 反代用的话，可以改成 "127.0.0.1:28027:28027"，
-      # 这样公网只能经反代访问（推荐）。
-      - "28027:28027"
+      # 默认只绑本机回环，由 1Panel 的 OpenResty 反代对外；确需直连再改回 "28027:28027"
+      # （容器会以非 root 运行，不依赖 Docker 端口转发以外的 root 权限）。
+      - "127.0.0.1:28027:28027"
     volumes:
       - ./data:/app/data
     environment:
       TZ: Asia/Shanghai
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       # 用 /api/v1/health 而不是管理台首页：API 路径不受 server.prefix 影响，
       # 改前缀（根路径 / 或 /litv）都不用跟着改这里。

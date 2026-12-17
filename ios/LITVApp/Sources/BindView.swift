@@ -28,69 +28,97 @@ struct BindView: View {
     private static let defaultPort = "28027"
 
     var body: some View {
-        VStack(spacing: 20) {
-            Spacer()
-            Text("LITV")
-                .font(.system(size: 40, weight: .bold))
-                .foregroundColor(.white)
-            Text("直播多终端 · 私有部署")
-                .font(.subheadline)
-                .foregroundColor(.gray)
+        ScrollView {
+            VStack(spacing: 20) {
+                Spacer(minLength: 24)
+                Text("LITV")
+                    .font(.system(size: 40, weight: .bold))
+                    .foregroundColor(.white)
+                Text("直播多终端 · 私有部署")
+                    .font(.subheadline)
+                    .foregroundColor(.gray)
 
-            VStack(spacing: 10) {
-                if useDomain {
-                    domainField
-                } else {
-                    ipFields
-                }
+                VStack(spacing: 10) {
+                    if useDomain {
+                        domainField
+                    } else {
+                        ipFields
+                    }
 
-                Button {
-                    toggleMode()
-                } label: {
-                    Text(useDomain ? "用 IP 分框输入" : "用域名访问")
-                        .font(.footnote)
-                        .foregroundColor(Color(red: 0.176, green: 0.831, blue: 0.749))
+                    Button {
+                        toggleMode()
+                    } label: {
+                        Text(useDomain ? "用 IP 分框输入" : "用域名访问")
+                            .font(.footnote)
+                            .foregroundColor(Color(red: 0.176, green: 0.831, blue: 0.749))
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(useDomain ? "切换到 IP 分框输入" : "切换到域名输入")
+
+                    // AGENTS §6：用户自有 LAN 服务允许 HTTP，但必须让用户明确知道是明文。
+                    if usesPlaintext {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(.orange)
+                            Text("当前地址使用 HTTP 明文传输。局域网自建服务可以这样用；公网访问请改用 HTTPS，避免绑定码与令牌被窃听。")
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("警告：当前地址使用 HTTP 明文传输，公网访问请改用 HTTPS")
+                    }
 
-                TextField("绑定码（可留空，去管理台批准）", text: $code)
-                    .keyboardType(.numberPad)
-                    .padding()
-                    .background(Color.white.opacity(0.08))
+                    TextField("绑定码（可留空，去管理台批准）", text: $code)
+                        .keyboardType(.numberPad)
+                        .padding()
+                        .background(Color.white.opacity(0.08))
+                        .cornerRadius(10)
+                        .accessibilityLabel("绑定码，可留空")
+                }
+                .padding(.horizontal, 28)
+
+                Button(action: bind) {
+                    HStack {
+                        if busy { ProgressView().padding(.trailing, 6) }
+                        Text(busy ? "处理中…" : (pending ? "等待批准" : "绑定"))
+                            .fontWeight(.semibold)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(Color(red: 0.176, green: 0.831, blue: 0.749))
+                    .foregroundColor(.black)
                     .cornerRadius(10)
-            }
-            .padding(.horizontal, 28)
-
-            Button(action: bind) {
-                HStack {
-                    if busy { ProgressView().padding(.trailing, 6) }
-                    Text(busy ? "处理中…" : (pending ? "等待批准" : "绑定"))
-                        .fontWeight(.semibold)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .background(Color(red: 0.176, green: 0.831, blue: 0.749))
-                .foregroundColor(.black)
-                .cornerRadius(10)
-            }
-            .disabled(busy)
-            .padding(.horizontal, 28)
+                .disabled(busy)
+                .opacity(busy ? 0.7 : 1)
+                .padding(.horizontal, 28)
+                .accessibilityLabel(busy ? "正在绑定" : "绑定设备")
 
-            if let err = session.errorText {
-                Text(err).foregroundColor(.red).font(.footnote)
-                    .multilineTextAlignment(.center).padding(.horizontal, 28)
-            }
-            if !session.statusText.isEmpty {
-                Text(session.statusText).foregroundColor(.gray).font(.footnote)
-                    .multilineTextAlignment(.center).padding(.horizontal, 28)
-            }
+                if let err = session.errorText {
+                    Text(err).foregroundColor(.red).font(.footnote)
+                        .multilineTextAlignment(.center).padding(.horizontal, 28)
+                        .accessibilityLabel("错误：\(err)")
+                }
+                if !session.statusText.isEmpty {
+                    Text(session.statusText).foregroundColor(.gray).font(.footnote)
+                        .multilineTextAlignment(.center).padding(.horizontal, 28)
+                }
 
-            Spacer()
-            Text("本 App 不提供任何直播源，请自行导入并确保来源合法")
-                .font(.caption2).foregroundColor(.gray.opacity(0.7))
-                .multilineTextAlignment(.center).padding(.horizontal, 40).padding(.bottom, 20)
+                Spacer(minLength: 24)
+                Text("本 App 不提供任何直播源，请自行导入并确保来源合法")
+                    .font(.caption2).foregroundColor(.gray.opacity(0.8))
+                    .multilineTextAlignment(.center).padding(.horizontal, 40).padding(.bottom, 20)
+            }
         }
         .onAppear { fill(from: session.serverBase) }
+    }
+
+    /// 当前拼出的地址是否为明文 HTTP（用于显示风险提示）。
+    private var usesPlaintext: Bool {
+        (composeAddr() ?? "").hasPrefix("http://")
     }
 
     // ---------------------------------------------------------------- 地址输入
@@ -112,6 +140,7 @@ struct BindView: View {
                         if digits != val { ip[i] = digits }
                         if digits.count == 3, i < 3 { focusedField = i + 1 }
                     }
+                    .accessibilityLabel("IP 第 \(i + 1) 段")
                 if i < 3 {
                     Text(".").foregroundColor(.gray)
                 }
@@ -129,6 +158,7 @@ struct BindView: View {
                     let digits = String(val.filter { $0.isNumber }.prefix(5))
                     if digits != val { port = digits }
                 }
+                .accessibilityLabel("端口")
         }
     }
 
@@ -140,6 +170,7 @@ struct BindView: View {
             .padding()
             .background(Color.white.opacity(0.08))
             .cornerRadius(10)
+            .accessibilityLabel("服务器域名，可带端口；需要明文 HTTP 请以 http:// 开头")
     }
 
     private func toggleMode() {

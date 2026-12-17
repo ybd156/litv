@@ -240,3 +240,37 @@ func (s *Signer) VerifySegment(channelID int64, target string, exp int64, device
 	}
 	return nil
 }
+
+// segmentStreamSignature 在分片签名里额外绑定线路 id。
+//
+// 清单缓存只有 2 秒，而分片地址的签名有效期是 12 小时。不把线路绑进签名，
+// 2 秒后的分片请求只能回退 BestStream 取请求头；源站要求 Referer 时，
+// 一旦 BestStream 选到另一条线路，清单能取到、分片却 403。
+func segmentStreamSignature(secret []byte, channelID, streamID int64, target string, exp int64, deviceKey string) string {
+	norm := normalizeSegmentTarget(target)
+	payload := fmt.Sprintf("seg|%d|%d|%s|%d|%s", channelID, streamID, norm, exp, deviceKey)
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(payload))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// SignSegmentStream 生成绑定线路 id 的分片签名。
+func (s *Signer) SignSegmentStream(channelID, streamID int64, target string, exp int64, deviceKey string) string {
+	if streamID <= 0 {
+		return s.SignSegment(channelID, target, exp, deviceKey)
+	}
+	return segmentStreamSignature(s.secret, channelID, streamID, target, exp, deviceKey)
+}
+
+// VerifySegmentStream 校验分片签名。streamID>0 时必须匹配带线路的签名格式；
+// streamID=0 时兼容旧的不带线路分片签名（已发出的老地址继续可用）。
+func (s *Signer) VerifySegmentStream(channelID, streamID int64, target string, exp int64, deviceKey, sig string) error {
+	if exp < time.Now().Unix() {
+		return fmt.Errorf("分片地址已过期")
+	}
+	want := s.SignSegmentStream(channelID, streamID, target, exp, deviceKey)
+	if subtle.ConstantTimeCompare([]byte(want), []byte(sig)) != 1 {
+		return fmt.Errorf("分片地址签名无效")
+	}
+	return nil
+}

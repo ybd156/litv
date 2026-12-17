@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   NButton,
   NCheckbox,
@@ -39,30 +39,52 @@ import { canWrite } from '@/session'
 const logoBusy = ref(false)
 const logoStatus = ref<logosApi.LogoCacheStatus | null>(null)
 let logoPoll: number | undefined
+let logoPollBusy = false
+let disposed = false
+
+function clearLogoPoll(): void {
+  if (logoPoll !== undefined) {
+    window.clearInterval(logoPoll)
+    logoPoll = undefined
+  }
+}
+
+/** 轮询函数：页面隐藏时跳过本轮，且同一时刻最多一个状态请求在飞（避免慢请求叠加）。 */
+async function pollLogoStatus(): Promise<void> {
+  if (logoPollBusy || document.hidden || disposed) return
+  logoPollBusy = true
+  try {
+    const s = await logosApi.logoCacheStatus()
+    if (disposed) return
+    logoStatus.value = s
+    if (s.running) return
+    clearLogoPoll()
+    logoBusy.value = false
+    if (s.failed > 0) {
+      toast.warning(`台标缓存完成：本地化 ${s.cached}，失败 ${s.failed}（${s.last_err || '见日志'}）`)
+    } else {
+      toast.success(`台标缓存完成：本地化 ${s.cached} 个，跳过 ${s.skipped} 个`)
+    }
+    void reloadAll()
+  } catch {
+    clearLogoPoll()
+    logoBusy.value = false
+  } finally {
+    logoPollBusy = false
+  }
+}
 
 async function startLogoCache() {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，不能缓存台标')
+    return
+  }
   logoBusy.value = true
   try {
     await logosApi.startLogoCache()
-    window.clearInterval(logoPoll)
-    logoPoll = window.setInterval(async () => {
-      try {
-        const s = await logosApi.logoCacheStatus()
-        logoStatus.value = s
-        if (s.running) return
-        window.clearInterval(logoPoll)
-        logoBusy.value = false
-        if (s.failed > 0) {
-          toast.warning(`台标缓存完成：本地化 ${s.cached}，失败 ${s.failed}（${s.last_err || '见日志'}）`)
-        } else {
-          toast.success(`台标缓存完成：本地化 ${s.cached} 个，跳过 ${s.skipped} 个`)
-        }
-        void reloadAll()
-      } catch {
-        window.clearInterval(logoPoll)
-        logoBusy.value = false
-      }
-    }, 2000)
+    if (disposed) return
+    clearLogoPoll()
+    logoPoll = window.setInterval(() => void pollLogoStatus(), 2000)
   } catch (e) {
     logoBusy.value = false
     toast.error(toErrorMessage(e))
@@ -311,7 +333,7 @@ function rowProps(row: Channel): HTMLAttributes {
   const isDragging = dragKey.value === row.id
   const isOver = overKey.value === row.id && dragKey.value !== null && !isDragging
   return {
-    draggable: true,
+    draggable: canWrite.value,
     class: isDragging ? 'dragging' : isOver ? 'drag-over' : '',
     onDragstart: (e: Event) => start(row.id, e as DragEvent),
     onDragover: (e: Event) => over(row.id, e as DragEvent),
@@ -328,6 +350,10 @@ async function batch(
   action: 'enable' | 'disable' | 'delete' | 'set_group',
   value?: string,
 ): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，不能批量修改频道')
+    return
+  }
   const ids = selectedIds.value
   if (!ids.length) return
   try {
@@ -358,6 +384,10 @@ function confirmBatchDelete(): void {
 }
 
 async function applyBatchGroup(): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，不能修改分组')
+    return
+  }
   const name = batchGroupValue.value.trim()
   if (!name) {
     toast.warning('先填一个分组名')
@@ -370,16 +400,28 @@ async function applyBatchGroup(): Promise<void> {
 
 // ---------- 单条操作 ----------
 function openCreate(): void {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，不能新增频道')
+    return
+  }
   editing.value = null
   formShow.value = true
 }
 
 function openEdit(row: Channel): void {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，不能编辑频道')
+    return
+  }
   editing.value = row
   formShow.value = true
 }
 
 function remove(row: Channel): void {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，不能删除频道')
+    return
+  }
   confirmDanger({
     action: `删除频道「${row.name}」`,
     count: row.stream_count ?? 0,
@@ -404,6 +446,10 @@ function remove(row: Channel): void {
  * 服务端已改成按需更新，前端这里也只说「我要改什么」，两边都收窄。
  */
 async function applyToggle(row: Channel): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，不能启用或停用频道')
+    return
+  }
   const next = !row.enabled
   try {
     await channelsApi.patchChannel(row.id, { enabled: next })
@@ -459,12 +505,21 @@ function logoCell(row: Channel) {
   ]
   return h(
     NDropdown,
-    { options, trigger: 'click', onSelect: (k: string) => void handleLogoAction(row, k) },
+    {
+      options,
+      trigger: 'click',
+      disabled: !canWrite.value,
+      onSelect: (k: string) => void handleLogoAction(row, k),
+    },
     { default: () => inner },
   )
 }
 
 async function handleLogoAction(row: Channel, key: string): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，不能修改台标')
+    return
+  }
   if (key === 'fetch') {
     try {
       await channelsApi.fetchLogo(row.id)
@@ -653,6 +708,7 @@ const columns = computed<DataTableColumns<Channel>>(() => {
                   size: 'tiny',
                   quaternary: true,
                   disabled: !canWrite.value,
+                  'aria-label': '上移频道',
                   onClick: () => void move(row.id, -1),
                 },
                 { icon: () => h(Icon, { name: 'up', size: 14 }) },
@@ -667,6 +723,7 @@ const columns = computed<DataTableColumns<Channel>>(() => {
                   size: 'tiny',
                   quaternary: true,
                   disabled: !canWrite.value,
+                  'aria-label': '下移频道',
                   onClick: () => void move(row.id, 1),
                 },
                 { icon: () => h(Icon, { name: 'down', size: 14 }) },
@@ -695,6 +752,8 @@ const columns = computed<DataTableColumns<Channel>>(() => {
               quaternary: true,
               type: 'error',
               disabled: !canWrite.value,
+              'aria-label': '删除频道',
+              title: '删除频道',
               onClick: () => remove(row),
             },
             { icon: () => h(Icon, { name: 'trash', size: 14 }) },
@@ -771,6 +830,17 @@ onMounted(async () => {
 watch(sourceFilter, () => {
   page.value = 1
   void loadChannels()
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  clearLogoPoll()
+  if (searchTimer !== undefined) {
+    window.clearTimeout(searchTimer)
+    searchTimer = undefined
+  }
+  // 卸载后到达的查询响应直接作废
+  queryGeneration += 1
 })
 </script>
 
@@ -998,7 +1068,7 @@ watch(sourceFilter, () => {
       <template #footer>
         <NSpace justify="end">
           <NButton quaternary @click="batchGroupShow = false">取消</NButton>
-          <NButton type="primary" @click="applyBatchGroup">确定</NButton>
+          <NButton type="primary" :disabled="!canWrite" @click="applyBatchGroup">确定</NButton>
         </NSpace>
       </template>
     </NModal>

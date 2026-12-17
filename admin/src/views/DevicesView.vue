@@ -21,8 +21,11 @@ interface DevicesData {
   pending: Device[]
 }
 
-const { data, loading, error, run } = useAsyncData<DevicesData>(async () => {
-  const [d, p] = await Promise.allSettled([devicesApi.listDevices(), devicesApi.listPendingDevices()])
+const { data, loading, error, refreshError, run } = useAsyncData<DevicesData>(async (signal) => {
+  const [d, p] = await Promise.allSettled([
+    devicesApi.listDevices({ signal }),
+    devicesApi.listPendingDevices({ signal }),
+  ])
   // 两个都失败才算「拉取失败」：现在这两个请求都是 silent（页面自己有错误块），
   // 要是这里也把失败吞掉，后端挂了页面会显示成「一台设备都没有」——比报错更误导人。
   if (d.status === 'rejected' && p.status === 'rejected') throw d.reason
@@ -62,6 +65,11 @@ async function loadEdgeInfo(): Promise<void> {
 }
 
 async function revealCode(): Promise<void> {
+  // 只读账号不展示明文绑定码；服务端 reveal=1 接口也必须自行校验管理员权限
+  if (!canWrite.value) {
+    toast.warning('当前账号没有管理权限，不能查看绑定码明文')
+    return
+  }
   revealBusy.value = true
   try {
     edgeInfo.value = await systemApi.fetchEdgeSettings(true)
@@ -309,6 +317,7 @@ onMounted(() => {
           size="tiny"
           quaternary
           :loading="revealBusy"
+          :disabled="!canWrite"
           @click="revealCode"
         >
           显示
@@ -352,6 +361,7 @@ onMounted(() => {
       <StateBlock
         :loading="loading && !data"
         :error="error"
+        :stale-error="refreshError"
         :empty="devices.length === 0"
         :min-height="320"
         @retry="run()"

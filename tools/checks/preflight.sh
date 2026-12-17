@@ -9,9 +9,10 @@
 #
 # 检查内容：
 #   1. 所有 .github/workflows/*.yml 能被 YAML 解析
-#   2. 所有 .sh 脚本 bash -n 通过
+#   2. 所有 .sh 脚本，以及无扩展名但带 bash shebang 的脚本（scripts/litv、
+#      packaging/fnos/cmd/*、packaging/fnos/wizard/* 等）bash -n 通过
 #   3. 所有 .py 脚本语法正确
-#   4. shell 脚本里没有「注释插进续行命令」
+#   4. 上述 shell 脚本里没有「注释插进续行命令」
 #
 # 用法：./tools/checks/preflight.sh
 # =============================================================================
@@ -60,14 +61,34 @@ fi
 
 # ---------------------------------------------------------------- 2. bash -n
 say "检查 shell 脚本语法"
-while IFS= read -r f; do
+# 先收 .sh，再收无扩展名但 shebang 是 bash/sh 的脚本（scripts/litv、fnOS 生命周期脚本、向导等）。
+# 用 bash -n 本身判断可解析性，不依赖扩展名。
+list_shell_files() {
+  find . -name '*.sh' -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/build/*' 2>/dev/null
+  while IFS= read -r f; do
+    case "$f" in
+      *.sh) continue ;;
+    esac
+    [ -f "$f" ] || continue
+    head_line=$(head -n 1 "$f" 2>/dev/null || true)
+    case "$head_line" in
+      '#!/bin/bash'*|'#!/usr/bin/env bash'*|'#!/bin/sh'*|'#!/usr/bin/env sh'*) printf '%s\n' "$f" ;;
+    esac
+  done < <(find scripts packaging/fnos/cmd packaging/fnos/wizard tools build/test -type f \
+             -not -path '*/node_modules/*' -not -path '*/build/*' 2>/dev/null)
+}
+mapfile -t SHELL_FILES < <(list_shell_files | sort -u)
+if [ "${#SHELL_FILES[@]}" -eq 0 ]; then
+  bad "没有找到任何 shell 脚本，预检失去了意义"
+fi
+for f in "${SHELL_FILES[@]}"; do
   if bash -n "$f" 2>/dev/null; then
     ok "$f"
   else
     bad "$f bash -n 失败"
     bash -n "$f" 2>&1 | head -3
   fi
-done < <(find . -name '*.sh' -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/build/*' 2>/dev/null)
+done
 
 # ---------------------------------------------------------------- 3. python 语法
 say "检查 python 脚本语法"
@@ -82,10 +103,8 @@ done < <(find tools -name '*.py' -not -path '*/.git/*' 2>/dev/null)
 
 # ---------------------------------------------------------------- 4. 续行注释
 say "检查续行命令里有没有插注释"
-sh_files=$(find . -name '*.sh' -not -path './.git/*' -not -path '*/node_modules/*' -not -path '*/build/*' 2>/dev/null | tr '\n' ' ')
-if [ -n "$sh_files" ]; then
-  # shellcheck disable=SC2086
-  if "$PY" tools/checks/check-continuation.py $sh_files; then
+if [ "${#SHELL_FILES[@]}" -gt 0 ]; then
+  if "$PY" tools/checks/check-continuation.py "${SHELL_FILES[@]}"; then
     ok "续行检查通过"
   else
     bad "有注释插在续行命令里"

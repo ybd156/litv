@@ -150,15 +150,24 @@ func DefaultPolicy() Policy { return Policy{} }
 // 已经解析好的 "ip:port"（域名在这一步之前就解完了）。
 // 所以这里判的是真正要连的 IP，DNS rebinding 换不了这个值。
 func (p Policy) Control(network, address string, _ syscall.RawConn) error {
-	if p.AllowLoopback {
-		return nil
-	}
 	// 非 "ip:port" 形式的地址（unix socket 等）不归本策略管。
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return nil
 	}
-	addr := ap.Addr()
+	return p.CheckAddr(ap.Addr())
+}
+
+// CheckAddr 对单个已解析的 IP 应用本策略。
+//
+// 与 Control 的关系：Control 是拨号时的最后一道闸（防 DNS rebinding）；
+// 任何提前做「解析后校验」的调用方（例如本地 HTTP 代理预检 hostname）
+// 也应当复用这一个函数，保证判定口径一致。
+func (p Policy) CheckAddr(addr netip.Addr) error {
+	if p.AllowLoopback {
+		return nil
+	}
+	addr = addr.Unmap().WithZone("")
 	if Blocked(addr) {
 		return fmt.Errorf("%w: %s", ErrBlockedAddress, addr)
 	}

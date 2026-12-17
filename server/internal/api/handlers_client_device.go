@@ -79,6 +79,13 @@ func (a *API) deviceRegister(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, 1001, "device_key 不能为空")
 		return
 	}
+	// 长度/字符上限：device_key 会参与 token 哈希、审计指纹与 DB 唯一索引，
+	// 不设限时超长请求体会被重复哈希/写库放大（item #9 低危加固）。
+	if len(body.DeviceKey) > 256 || strings.ContainsAny(body.DeviceKey, "\r\n\x00") {
+		outcome = registerBad
+		fail(w, http.StatusBadRequest, 1001, "device_key 不合法")
+		return
+	}
 	body.Platform = strings.ToLower(strings.TrimSpace(body.Platform))
 	if store.IsReservedDevicePlatform(body.Platform) {
 		outcome = registerBad

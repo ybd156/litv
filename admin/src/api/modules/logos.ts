@@ -61,9 +61,9 @@ export function startLogoCache(ids?: number[]): Promise<{ status: string }> {
   return http.post<{ status: string }>('logos/cache', body, { silent: true })
 }
 
-/** 读进度：`running=false` 就是这一轮结束了。 */
-export function logoCacheStatus(): Promise<LogoCacheStatus> {
-  return http.get<LogoCacheStatus>('logos/cache', undefined, { silent: true })
+/** 读进度：`running=false` 就是这一轮结束了。可传 signal 在停轮询/切页时中止请求。 */
+export function logoCacheStatus(signal?: AbortSignal): Promise<LogoCacheStatus> {
+  return http.get<LogoCacheStatus>('logos/cache', undefined, { silent: true, signal })
 }
 
 /**

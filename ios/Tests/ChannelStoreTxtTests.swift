@@ -137,4 +137,30 @@ final class ChannelStoreTxtTests: XCTestCase {
     func testCacheAlgoCoversTxtSupport() {
         XCTAssertEqual(ChannelStore.cacheAlgo, 4)
     }
+
+    /// Windows 工具导出的源常带 UTF-8 BOM：BOM 不能粘在分组名/频道名上。
+    func testTxtWithBOMDoesNotPolluteGroupName() {
+        let text = "\u{FEFF}央视频道,#genre#\nCCTV1,http://a/1.m3u8\n"
+        let p = parse(text)
+        XCTAssertEqual(p.merged.count, 1)
+        guard let ch = p.merged["name:cctv1"] else {
+            return XCTFail("BOM 导致频道名没解析出来")
+        }
+        XCTAssertEqual(ch.name, "CCTV1")
+        XCTAssertEqual(ch.group, "央视频道")
+        XCTAssertEqual(p.urlById[ch.id], "http://a/1.m3u8")
+    }
+
+    /// M3U 带 BOM 同样要能识别并去掉 BOM。
+    func testM3UWithBOMStillParses() {
+        let text = "\u{FEFF}#EXTM3U\n#EXTINF:-1 group-title=\"央视\",CCTV1\nhttp://a/1.m3u8\n"
+        let p = parse(text)
+        XCTAssertEqual(p.merged.count, 1)
+        guard let ch = p.merged.values.first else {
+            return XCTFail("BOM 导致 M3U 没解析出来")
+        }
+        XCTAssertEqual(ch.name, "CCTV1")
+        XCTAssertEqual(ch.group, "央视")
+        XCTAssertEqual(p.urlById[ch.id], "http://a/1.m3u8")
+    }
 }

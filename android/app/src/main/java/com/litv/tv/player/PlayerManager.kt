@@ -67,6 +67,25 @@ class PlayerManager(
     var callback: Callback? = null
 
     /**
+     * 所有宿主回调统一切到主线程（已在主线程时同步执行，保持既有顺序）。
+     * 引擎、广播和计时器来源线程不一致，直接调用会让 Activity 在非 UI 线程改控件。
+     */
+    private inline fun dispatchCallback(crossinline block: (Callback) -> Unit) {
+        val cb = callback ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (!released) block(cb)
+        } else {
+            main.post { if (!released) block(cb) }
+        }
+    }
+
+    private fun dispatchDirectFailed(reason: String) {
+        val cb = onDirectFailed ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) cb(reason)
+        else main.post { if (!released) cb(reason) }
+    }
+
+    /**
      * 当前播的是回看/时移（有限时长内容）。
      *
      * 只影响一件事：`onEnded` 时不再按「直播断流」重连换内核，而是交给上层
@@ -424,7 +443,7 @@ class PlayerManager(
         // 计时基准一并推到现在，免得 16 秒那条在 1 秒后又判定一次并重建。
         // 只挪基准，不改位置判据本身（isStalled 的阈值语义完全不动）。
         lastPosChangeAt = android.os.SystemClock.elapsedRealtime()
-        callback?.onStall(frozenMs.toInt())
+        dispatchCallback { it.onStall(frozenMs.toInt()) }
         when (action) {
             StallAction.REBUILD_SAME -> {
                 Log.w(TAG, "画面停帧 ${frozenMs}ms，第 $n 次动作：重建当前内核")
@@ -442,7 +461,7 @@ class PlayerManager(
                 Log.e(TAG, "画面停帧已恢复 ${n - 1} 次仍卡，本轮停止重试")
                 com.litv.tv.data.PlayLog.w(TAG, "画面停帧已恢复 ${n - 1} 次仍卡，本轮停止重试")
                 stopStallWatchdog()
-                callback?.onError("播放反复停帧，正在等待自动重试（也可换台）")
+                dispatchCallback { it.onError("播放反复停帧，正在等待自动重试（也可换台）") }
                 main.postDelayed(giveUpRetry, GIVE_UP_RETRY_MS)
             }
 
@@ -466,7 +485,7 @@ class PlayerManager(
             Log.e(TAG, "已自动恢复 $MAX_STALL_RECOVER 次仍然卡死，本轮停止重试")
             com.litv.tv.data.PlayLog.w(TAG, "已自动恢复 $MAX_STALL_RECOVER 次仍然卡死，本轮停止重试")
             stopStallWatchdog()
-            callback?.onError("播放反复卡死，正在等待自动重试（也可换台）")
+            dispatchCallback { it.onError("播放反复卡死，正在等待自动重试（也可换台）") }
             // 以前这里是**永久放弃**：屏幕停在"所有内核均失败"，不换台就永远不动。
             // 源侧抖动是暂时的，60 秒后再试一次；期间用户换台也会正常重置。
             main.postDelayed(giveUpRetry, GIVE_UP_RETRY_MS)
@@ -476,7 +495,7 @@ class PlayerManager(
         com.litv.tv.data.PlayLog.w(TAG, "判定卡死，第 $stallRecovered 次自动恢复")
         // QoE：把"这次到底冻了多久"报上去。服务端的 StallRate / rebuffer_ratio
         // 在此之前**恒为 0**（客户端只报过 start），面板会显示"卡顿率 0%"主动误导。
-        callback?.onStall(frozenMs.toInt())
+        dispatchCallback { it.onStall(frozenMs.toInt()) }
         if (stallRecovered >= 2 && directMode) {
             // 同一个台连续卡两次，多半是这条直连线路有问题。
             // 交给上层：先换这个台的下一条线路，都没得换才改走中转
@@ -484,7 +503,7 @@ class PlayerManager(
             Log.w(TAG, "连续卡死，交给上层换线路")
             com.litv.tv.data.PlayLog.w(TAG, "连续卡死，交给上层换线路")
             directMode = false
-            onDirectFailed?.invoke("反复卡死")
+            dispatchDirectFailed("反复卡死")
             return
         }
         startCurrent()
@@ -492,7 +511,7 @@ class PlayerManager(
 
     /** 卡死放弃后的延时重试（60 秒一次，直到用户切台或暂停）。 */
     private val giveUpRetry = Runnable {
-        if (userPaused) return@Runnable
+        if (released || userPaused) return@Runnable
         Log.i(TAG, "卡死放弃后自动重试一次")
         com.litv.tv.data.PlayLog.w(TAG, "卡死放弃后自动重试一次")
         retryNow()
@@ -512,7 +531,7 @@ class PlayerManager(
 
     /** 手动/自动重试当前台（不计入换内核链）。 */
     fun retryNow() {
-        if (pendingChannelId <= 0) return
+        if (released || pendingChannelId <= 0) return
         stallRecovered = 0
         // 用户/系统发起的重试 = 新的一轮，画面停帧的阶梯（重建→换内核→放弃）重新给满。
         // 与 stallRecovered 的归零对称，否则放弃后 60 秒的自动重试会因为
@@ -830,10 +849,12 @@ class PlayerManager(
         runCatching { current?.stop() }
         Log.e(TAG, "起播总预算 ${PlaybackDefaults.START_BUDGET_MS}ms 用尽，放弃")
         com.litv.tv.data.PlayLog.w(TAG, "起播总预算 ${PlaybackDefaults.START_BUDGET_MS}ms 用尽，放弃")
-        callback?.onError(
-            "起播超时（${PlaybackDefaults.START_BUDGET_MS / 1000} 秒）：" +
-                "源站无响应或线路不可用，请换台或换线路"
-        )
+        dispatchCallback {
+            it.onError(
+                "起播超时（${PlaybackDefaults.START_BUDGET_MS / 1000} 秒）：" +
+                    "源站无响应或线路不可用，请换台或换线路"
+            )
+        }
     }
 
     /** 起播阶段的三个计时器一起撤（换台/失败/离开页面都要调，否则会互相打架）。 */
@@ -842,6 +863,9 @@ class PlayerManager(
         main.removeCallbacks(noDataWatchdog)
         main.removeCallbacks(noFrameWatchdog)
         main.removeCallbacks(budgetWatchdog)
+        // 换台/释放时上一轮的 VLC 复检一起撤销，避免新会话还在等 Surface 时
+        // 上一轮计时器到点拿旧引擎触发 retryNow。
+        main.removeCallbacks(vlcFrameRecheck)
         // 这里只撤定时器，**不清零** budgetDeadlineAt：
         // 清零会让 remainingBudgetMs() 返回 MAX_VALUE，排队的回调会以为预算无限。
         //
@@ -1102,7 +1126,7 @@ class PlayerManager(
             if (bustedUrl.contains(".m3u8", ignoreCase = true) &&
                 !bustedUrl.contains("127.0.0.1")
             ) {
-                com.litv.tv.data.LocalHlsProxy.rawUrlFor(bustedUrl)
+                com.litv.tv.data.LocalHlsProxy.rawUrlFor(bustedUrl, headers)
             } else null
         }.getOrNull()
         if (proxiedUrl != null) {
@@ -1215,7 +1239,9 @@ class PlayerManager(
             } else {
                 Log.e(TAG, "网络类失败已重试 $NET_RETRY_MAX 次，判定为网络问题，不换内核")
                 com.litv.tv.data.PlayLog.w(TAG, "网络类失败已重试 $NET_RETRY_MAX 次，判定为网络问题，不换内核")
-                callback?.onError("网络不可用：已重试 $NET_RETRY_MAX 次（每次 ${NET_RETRY_DELAY_MS / 1000} 秒）")
+                dispatchCallback {
+                    it.onError("网络不可用：已重试 $NET_RETRY_MAX 次（每次 ${NET_RETRY_DELAY_MS / 1000} 秒）")
+                }
             }
             return
         }
@@ -1283,7 +1309,7 @@ class PlayerManager(
         if (index != chainIndex) return
         main.removeCallbacks(startTimeout)
         if (chainIndex >= chain.size) {
-            callback?.onError(chainFailMessage())
+            dispatchCallback { it.onError(chainFailMessage()) }
             return
         }
         val kind = chain[chainIndex]
@@ -1316,7 +1342,7 @@ class PlayerManager(
                 com.litv.tv.data.PlayLog.w(TAG, "换内核（${kind.key}）后按静音状态重设音量 0")
             }
             currentKind = kind
-            callback?.onEngineChanged(kind)
+            dispatchCallback { it.onEngineChanged(kind) }
             engine = created
         }
 
@@ -1385,7 +1411,7 @@ class PlayerManager(
                     // 往上层报一次「内核已接管」：这个回调以前从没被转发出去，
                     // 所以 PlayerActivity.onPrepared 的覆写一直是死代码。
                     // 只在本次起播的第一回调时转发，重建/重试的后续回调不重复报。
-                    if (firstPrepare) callback?.onPrepared(0, 0)
+                    if (firstPrepare) dispatchCallback { it.onPrepared(0, 0) }
                     // 已经有字节了：转入阶段二，只看"有没有真的画出第一帧"。
                     if (!firstFrame && engineReportsFirstFrame) {
                         main.removeCallbacks(noFrameWatchdog)
@@ -1424,7 +1450,7 @@ class PlayerManager(
                         )
                     }
                     startStallWatchdog()
-                    callback?.onPlaying()
+                    dispatchCallback { it.onPlaying() }
                 }
             }
 
@@ -1447,7 +1473,7 @@ class PlayerManager(
                     if (budgetExpired || released) return@post
                     firstFrame = true
                     main.removeCallbacks(noFrameWatchdog)
-                    callback?.onFirstFrame()
+                    dispatchCallback { it.onFirstFrame() }
                 }
             }
 
@@ -1485,7 +1511,7 @@ class PlayerManager(
             }
 
             override fun onVideoSizeChanged(width: Int, height: Int, frameRate: Float) {
-                main.post { callback?.onVideoSizeChanged(width, height, frameRate) }
+                main.post { dispatchCallback { it.onVideoSizeChanged(width, height, frameRate) } }
             }
 
             override fun onEnded() {
@@ -1516,7 +1542,7 @@ class PlayerManager(
                         // 回看里的 ENDED 有两种含义（真播完 / 中途断），内核分不清，
                         // 交给上层按播放头位置判——这里不加任何"就是播完了"的假设。
                         Log.i(TAG, "回看 ENDED，交回上层判断")
-                        callback?.onReplayFinished()
+                        dispatchCallback { it.onReplayFinished() }
                         return@post
                     }
                     if (endedRetries < 2) {
@@ -1582,7 +1608,7 @@ class PlayerManager(
             Log.w(TAG, "直连首个内核失败（网络层：$reason），跳过其余内核，交给上层换线路")
             com.litv.tv.data.PlayLog.w(TAG, "直连首个内核失败（网络层：$reason），跳过其余内核")
             directMode = false
-            onDirectFailed?.invoke(reason)
+            dispatchDirectFailed(reason)
             return
         }
         // 锁定单一内核（设置里显式选了 exo / vlc / mpv）：不换内核，只在它自己身上重试。
@@ -1591,10 +1617,12 @@ class PlayerManager(
         if (chain.size <= 1) {
             lockedRetries++
             if (lockedRetries > MAX_LOCKED_RETRY) {
-                callback?.onError(
-                    "${currentKind?.key ?: "当前"} 内核连续 $MAX_LOCKED_RETRY 次失败" +
-                        "（已锁定内核、未自动切换，可在设置里换内核或改 auto）"
-                )
+                dispatchCallback {
+                    it.onError(
+                        "${currentKind?.key ?: "当前"} 内核连续 $MAX_LOCKED_RETRY 次失败" +
+                            "（已锁定内核、未自动切换，可在设置里换内核或改 auto）"
+                    )
+                }
                 return
             }
             Log.w(TAG, "内核 ${currentKind?.key} 失败($reason)，已锁定内核，第 $lockedRetries 次重建")
@@ -1606,7 +1634,7 @@ class PlayerManager(
         }
         chainIndex++
         if (chainIndex >= chain.size) {
-            callback?.onError(chainFailMessage())
+            dispatchCallback { it.onError(chainFailMessage()) }
             return
         }
         // 换内核必须重建
@@ -1683,6 +1711,10 @@ class PlayerManager(
     fun contentDurationMs(): Long = runCatching { current?.durationMs() ?: -1L }.getOrDefault(-1L)
 
     override fun resume() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { resume() }
+            return
+        }
         // 停久了就别「接着播」：直播已经往前走了，续播只会先放一段旧内容
         // 再撞 BEHIND_LIVE_WINDOW 跳边缘（电视实测如此）。交给上层重连到直播边缘，
         // 回看不受影响（回看本来就该从暂停处接着看，所以 replayMode 时不判）。
@@ -1771,7 +1803,10 @@ class PlayerManager(
         cancelPendingEngineStart()
         removeStartTimers()
         main.removeCallbacks(budgetWatchdog)
+        main.removeCallbacks(giveUpRetry)
         stopStallWatchdog()
+        main.removeCallbacks(rateTicker)
+        rateArmed = false
         disposeEngine(current)
         current = null
         currentKind = null

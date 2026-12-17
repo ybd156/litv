@@ -22,8 +22,11 @@ jobs:
   build:
     runs-on: macos-latest
     timeout-minutes: 40
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: 安装工具
         run: brew install xcodegen

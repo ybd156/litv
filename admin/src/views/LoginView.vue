@@ -24,7 +24,27 @@ const gateway = hasGateway()
 const edge = isEdge()
 
 const message = useMessage()
-const username = ref(localStorage.getItem('litv_admin_user') ?? 'admin')
+const REMEMBER_KEY = 'litv_admin_user'
+
+/** localStorage 在隐私模式 / 禁用 Cookie 时读写会抛异常：登录流程不能被存储问题打断 */
+function readRememberedUser(): string {
+  try {
+    return localStorage.getItem(REMEMBER_KEY) || 'admin'
+  } catch {
+    return 'admin'
+  }
+}
+
+function persistRememberedUser(name: string | null): void {
+  try {
+    if (name) localStorage.setItem(REMEMBER_KEY, name)
+    else localStorage.removeItem(REMEMBER_KEY)
+  } catch {
+    /* 存不了就只影响「记住账号」，不影响已登录状态（token 写入同样有 try/catch） */
+  }
+}
+
+const username = ref(readRememberedUser())
 const password = ref('')
 const remember = ref(true)
 const showPwd = ref(false)
@@ -46,8 +66,8 @@ async function submit(): Promise<void> {
     // 服务端应急登录只接受 password；多传 username 会被严格 JSON 解码拒绝。
     const r = await authApi.login(password.value)
     setAdminToken(r.token)
-    if (gateway && remember.value) localStorage.setItem('litv_admin_user', username.value)
-    else localStorage.removeItem('litv_admin_user')
+    if (gateway && remember.value) persistRememberedUser(username.value.trim() || 'admin')
+    else persistRememberedUser(null)
     message.success('登录成功')
     // ★ 必须先把 hash 从 #/login 挪走再刷新。
     //
@@ -118,7 +138,7 @@ function showPasswordHint(): void {
             <span>记住账号</span>
           </label>
           <span v-else />
-          <a class="forget" href="javascript:void 0" @click="showPasswordHint">忘记了？</a>
+          <button type="button" class="forget" @click="showPasswordHint">忘记了？</button>
         </div>
 
         <p v-if="error" class="err">{{ error }}</p>
@@ -221,11 +241,20 @@ h1 {
   cursor: pointer;
 }
 .forget {
+  padding: 2px 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  font: inherit;
   color: #8b949e;
-  text-decoration: none;
+  cursor: pointer;
 }
 .forget:hover {
   color: #2dd4bf;
+}
+.forget:focus-visible {
+  outline: 2px solid #35c7e6;
+  outline-offset: 2px;
 }
 .err {
   margin: 0;

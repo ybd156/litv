@@ -104,7 +104,9 @@ code="${final%%:*}"; hops="${final##*:}"
 if [ "${code}" = "200" ]; then
     ok "管理台首页 /app/litv/ -> 200"
 elif [ "${hops}" -ge 5 ]; then
-    known "管理台首页 /app/litv/ 301 重定向死循环（${hops} 跳）——服务端 web.Handler 缺陷，与打包无关"
+    # 以前这里记成 known 让脚本保持「通过」，等于门禁对首页死循环失明。
+    # 首页打不开是真实缺陷，必须失败。
+    bad "管理台首页 /app/litv/ 301 重定向死循环（${hops} 跳）——服务端 web.Handler 缺陷"
 else
     bad "首页返回 ${code}（重定向 ${hops} 次）"
 fi

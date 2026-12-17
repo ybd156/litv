@@ -184,6 +184,10 @@ async function onImport(ev: Event): Promise<void> {
 }
 
 async function submit(): Promise<void> {
+  if (!canWrite.value) {
+    toast.warning('当前为只读访问，不能保存 EPG 源')
+    return
+  }
   if (!form.value.name.trim() || !form.value.url.trim()) {
     toast.warning('名称和地址都要填')
     return
@@ -466,7 +470,7 @@ onMounted(() => {
       <template #footer>
         <NSpace justify="end">
           <NButton quaternary @click="showAdd = false">取消</NButton>
-          <NButton type="primary" :loading="saving" @click="submit">
+          <NButton type="primary" :loading="saving" :disabled="!canWrite" @click="submit">
             {{ editing ? '保存' : '添加' }}
           </NButton>
         </NSpace>

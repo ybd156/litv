@@ -1,4 +1,4 @@
-import { adminToken, apiUrl, http } from '../http'
+import { adminToken, apiUrl, http, raiseUnauthorized } from '../http'
 import { asArray } from '../normalize'
 import type { PreviewItem, PreviewResult, Source, SourceInput, SourceRefreshResponse } from '../types'
 import { decodeSourceBytes, parseSourceText } from '@/utils/m3u'
@@ -12,8 +12,8 @@ const PREVIEW_LIMIT = 50
  * silent：源管理页与概览页都有自己的错误态（`StateBlock` / `Promise.allSettled`），
  * 不需要再叠一条全局红条。
  */
-export async function listSources(): Promise<Source[]> {
-  const raw = await http.get<unknown>('sources', undefined, { silent: true })
+export async function listSources(opts?: { signal?: AbortSignal }): Promise<Source[]> {
+  const raw = await http.get<unknown>('sources', undefined, { silent: true, signal: opts?.signal })
   return asArray<Source>(raw)
 }
 
@@ -59,12 +59,12 @@ export function refreshSource(id: number): Promise<SourceRefreshResponse> {
  *   · 边缘部署（Worker）：`/preview` 只回 `{ raw_path }`——解析在浏览器里做。
  *     Worker 每次请求只有 10ms CPU，解析上千条 m3u 必然越界（1102）。
  */
-export async function previewSource(id: number): Promise<PreviewResult> {
-  const raw = await http.get<unknown>(`sources/${id}/preview`, undefined, { silent: true })
+export async function previewSource(id: number, opts?: { signal?: AbortSignal }): Promise<PreviewResult> {
+  const raw = await http.get<unknown>(`sources/${id}/preview`, undefined, { silent: true, signal: opts?.signal })
 
   const obj = (raw ?? {}) as Record<string, unknown>
   if (typeof obj.raw_path === 'string' && obj.raw_path) {
-    const text = await fetchSourceText(obj.raw_path)
+    const text = await fetchSourceText(obj.raw_path, opts?.signal)
     const parsed = parseSourceText(text)
     return {
       items: parsed.items.slice(0, PREVIEW_LIMIT),
@@ -101,23 +101,36 @@ export async function previewSource(id: number): Promise<PreviewResult> {
  * 频道页在客户端解析模式下也用它：`/admin/channels` 只给 `raw_paths`，
  * 由浏览器逐个拉原文再解析（Worker 每次请求只有 10ms CPU，解析不了）。
  */
-export async function fetchSourceText(rawPath: string): Promise<string> {
+const RAW_PATH_RE = /^sources\/\d+\/raw$/
+
+export async function fetchSourceText(rawPath: string, signal?: AbortSignal): Promise<string> {
+  // ★ raw_path 来自服务端响应，属于不可信输入：只接受本服务的源原文路径，
+  // 绝不让前面的字符串拼成任意 URL / 跨域 / 带查询参数的地址。
+  const clean = (rawPath ?? '').trim().replace(/^\/+/, '')
+  if (!RAW_PATH_RE.test(clean)) {
+    throw new Error(`源原文路径不合法：${String(rawPath).slice(0, 80)}`)
+  }
   const headers: Record<string, string> = { Accept: '*/*' }
   const tk = adminToken()
   if (tk) headers.Authorization = `Bearer ${tk}`
 
   let res: Response
   try {
-    res = await fetch(apiUrl(rawPath), { method: 'GET', credentials: 'same-origin', headers })
+    res = await fetch(apiUrl(clean), { method: 'GET', credentials: 'same-origin', headers, signal })
   } catch (e) {
+    if (e instanceof DOMException && e.name === 'AbortError') throw e
     throw new Error(`拉取源失败：${e instanceof Error ? e.message : String(e)}`)
   }
 
+  if (res.status === 401) {
+    // 裸 fetch 不经过 http.ts 的信封解析，这里补上统一的未认证回调（清 token / 切登录页）
+    raiseUnauthorized()
+    throw new Error('登录态已过期，请重新登录后再预览')
+  }
   if (!res.ok) {
-    // 401 已经由 http 层统一处理；这里只把状态码变成人话
     throw new Error(
-      res.status === 401
-        ? '登录态已过期，请重新登录后再预览'
+      res.status === 403
+        ? '当前账号没有管理权限，不能读取源原文'
         : `拉取源失败（HTTP ${res.status}）`,
     )
   }

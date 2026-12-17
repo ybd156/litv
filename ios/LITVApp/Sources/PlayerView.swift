@@ -51,10 +51,25 @@ struct PlayerView: View {
     /// VLC 失败降级正在进行。VLCKit 一次失败可能连发两个状态回调
     /// （error + ended），不加锁会并发起两次降级请求、开两个 AVPlayer。
     @State private var fallbackInFlight = false
-    /// start() 正在跑。重试按钮连按会并发起多次，互相覆盖 player/loading → 卡死。
-    @State private var starting = false
-    /// 本次 start() 的开始时间。用于给上面的防重入加超时放行。
-    @State private var startAt = Date()
+    /// 本次起播的代际。每次 start()/切台递增；所有 await 之后、所有异步回调
+    /// 都必须校验 epoch + channelId 才能写状态/播放器，旧的迟到回调一律丢弃。
+    @State private var playEpoch = 0
+    /// 当前起播任务。切台/重试时先 cancel 再起新任务，取代旧的 `starting` 布尔锁
+    /// （布尔锁在卡住时只能靠 20 秒超时放行，且新旧请求会互相覆盖状态）。
+    @State private var playTask: Task<Void, Never>?
+    /// 最近一次收到播放器状态回调（含 buffering）的时间。watchdog 靠它区分
+    /// 「播放器毫无响应」与「还在缓冲、持续有回调」。
+    @State private var lastStateAt = Date()
+    /// 本次起播从何时开始处于 buffering（未出画面前）。
+    @State private var bufferingSince: Date?
+    /// engineMode 在加载中被切换：等本次 loading 结束后补一次重启，避免丢事件。
+    @State private var pendingEngineRestart = false
+    /// 音频中断（来电/闹钟）前是否正在播放，用于中断结束后按原状态恢复。
+    @State private var pausedByInterruption = false
+    /// 服务端下发的节目单日边界（dayOffset → start/end），用于按时区过滤本地 XMLTV。
+    @State private var epgBounds: [Int: (start: Int64, end: Int64)] = [:]
+    /// 节目单请求代际：快速连点日期时丢弃旧响应。
+    @State private var epgLoadToken = 0
     /// VLC 状态回调里只置位，真正取地址的 async 工作交给下面的 onChange 做。
     /// 回调本身不是 async 上下文，直接在里面 await 网络请求编译不过。
     @State private var fallbackRequested = false
@@ -170,12 +185,13 @@ struct PlayerView: View {
         .navigationTitle(active.name)
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: switched?.id) { _ in
-            // 换台：重新起播
-            Task { await start() }
+            // 换台：开始新的一代起播（旧任务/旧 VLC 已在 switchBy 里停掉）
+            start()
         }
         .onChange(of: fallbackRequested) { want in
             // VLC 判定失败后由这里接手降级（回调里不能直接 await）
             guard want else { return }
+            fallbackRequested = false
             Task { await fallbackToAVPlayer() }
         }
         .onChange(of: session.epgVersion) { _ in
@@ -185,11 +201,9 @@ struct PlayerView: View {
         }
         .onChange(of: session.engineMode) { _ in
             // 设置里换了播放内核就重起当前台。
-            // Android 靠 `onResume` 比对 `appliedEngine` 触发 `restartCurrent()`,
-            // iOS 没有对应的回前台时机（设置是 sheet/页内切换），直接盯这个值更可靠。
-            // 起播进行中不打断：那次 start() 已经按旧内核在跑了，让它自己走完。
-            guard !loading else { return }
-            Task { await start() }
+            // 起播进行中不立即打断（旧 start() 已按旧内核在跑），
+            // 但必须记下来，等 loading 结束后补一次重启，不能把事件丢掉。
+            if loading { pendingEngineRestart = true } else { start() }
         }
         // ★ 原来的四个入口（比例 / 节目单 / 时移 / 换线路）挂在这里的 `.toolbar` 上，
         //   但 PlayerView 由 PlayTab 直接返回、**不在 NavigationView 里**，
@@ -215,7 +229,7 @@ struct PlayerView: View {
             // 播放中屏幕常亮：不设的话看直播十几秒就黑屏，用户要不停点屏幕。
             UIApplication.shared.isIdleTimerDisabled = true
             showControls()
-            Task { await start() }
+            start()
         }
         .onChange(of: vSize) { nc in
             // 用户直接**旋转屏幕**退出全屏时，forceFullscreen 还留着 true，
@@ -224,8 +238,15 @@ struct PlayerView: View {
             if nc == .regular { forceFullscreen = false }
         }
         .onChange(of: loading) { v in
+            guard v == false else { return }
+            // engineMode 在加载中被切换：加载结束后补一次重启（不丢事件）
+            if pendingEngineRestart {
+                pendingEngineRestart = false
+                start()
+                return
+            }
             // QoE：首帧出来（loading 收起且没有错误）时上报起播耗时
-            guard v == false, !startReported, errorText == nil else { return }
+            guard !startReported, errorText == nil else { return }
             startReported = true
             let ms = playStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
             let ch = active.id
@@ -233,46 +254,49 @@ struct PlayerView: View {
             Task { await session.api.reportStats(
                 channelId: ch, event: "start", startupMs: ms, path: p, engine: e) }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .litvAudioInterruptionBegan)) { _ in
+            handleAudioInterruptionBegan()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .litvAudioInterruptionEnded)) { _ in
+            handleAudioInterruptionEnded()
+        }
         .onChange(of: scenePhase) { phase in
             // App 退到后台时 onDisappear **不会**触发，音频会一直响。
-            // 后台一律停播；回到前台重建播放器再播（和 Android 端一致：
-            // 唤醒后解码器常常出不了帧，续播容易变成黑屏）。
+            // 后台一律停播并结束本次 QoE 会话；回到前台重建播放器再播
+            // （和 Android 端一致：唤醒后解码器常常出不了帧，续播容易变成黑屏）。
             if phase == .active {
                 if pausedByBackground {
                     pausedByBackground = false
-                    Task { await start() }
+                    start()
                 }
-            } else if usingVLC || player != nil {
-                // ★ 判据必须带上 usingVLC：VLC 路径下 `player` 恒为 nil
-                // （播放在 VLCPlayerView 内部，由 VLCKit 自己持有实例），
-                // 只看 `player != nil` 的话 VLC 路径**永远进不来**——
-                // 表现就是"切到后台/锁屏，声音还在放"。
-                pausedByBackground = true
-                if let p = player {
-                    p.pause()
-                } else {
-                    vlc.pause()
+            } else {
+                // QoE：后台期间不继续计观看时长 —— 后台先上报 stop，
+                // 恢复时由新一次起播重新上报 start。
+                reportStop()
+                if usingVLC || player != nil, !paused {
+                    // ★ 判据必须带上 usingVLC：VLC 路径下 `player` 恒为 nil
+                    // （播放在 VLCPlayerView 内部，由 VLCKit 自己持有实例），
+                    // 只看 `player != nil` 的话 VLC 路径**永远进不来**——
+                    // 表现就是"切到后台/锁屏，声音还在放"。
+                    pausedByBackground = true
+                    if let p = player {
+                        p.pause()
+                    } else {
+                        vlc.pause()
+                    }
                 }
             }
         }
         .onDisappear {
             // 离开播放页必须恢复系统息屏策略，否则整个 App 都不会自动锁屏。
             UIApplication.shared.isIdleTimerDisabled = false
+            // 作废本代任务/回调，停掉旧 VLC 与 AVPlayer
+            playEpoch += 1
+            playTask?.cancel()
+            playTask = nil
             // QoE：离开播放页补一条 stop（带观看时长）
-            if startReported, let t0 = playStartedAt {
-                let ms = Int(Date().timeIntervalSince(t0) * 1000)
-                let ch = active.id
-                let p = playKind, e = usingVLC ? "vlc" : "avplayer"
-                Task { await session.api.reportStats(
-                    channelId: ch, event: "stop", watchMs: ms, path: p, engine: e) }
-            }
-            player?.pause()
-            player = nil
-            // KVO / 通知必须成对摘掉，否则 item 释放后再回调就是崩。
-            avWatcher?.stop()
-            avWatcher = nil
-            loadingWatchdog?.cancel()
-            loadingWatchdog = nil
+            reportStop()
+            stopCurrentPlayback()
             controlsHideTask?.cancel()
             controlsHideTask = nil
         }
@@ -360,6 +384,10 @@ struct PlayerView: View {
     private var videoContent: some View {
         // VLCKit 可用就用它（能解 AC3/裸 TS），否则退回 AVPlayer
         if usingVLC, let u = playURL {
+            // 捕获创建时的代际/频道：迟到的旧 VLC 回调（切台后旧播放器发出的
+            // .playing/.failed）必须被丢弃，不能让旧流污染新台的状态。
+            let epoch = playEpoch
+            let channelId = active.id
             // 参数顺序必须与 VLCPlayerView 的属性声明顺序一致
             // （Swift 的逐成员初始化器按声明顺序传参）
             VLCPlayerView(url: u, decodeMode: session.decodeMode,
@@ -370,26 +398,7 @@ struct PlayerView: View {
                 // VLCKit 的状态通知是在它自己的线程上发出的，直接改 @State
                 // 属于跨线程写 UI 状态；统一切回主线程再处理。
                 Task { @MainActor in
-                    switch st {
-                    case .playing:
-                        // 只有真正出过画面才算"起播过"：以前这句放在 switch 之前，
-                        // 于是第一次 .buffering 就把它置 true，下面那条判断等于失效。
-                        sawPlaybackState = true
-                        loading = false
-                        // 起播成功必须撤掉超时兜底，否则 8 秒后它会判定"还没起播"
-                        // 并弹出一个假超时（正常起播被它盖住）。
-                        loadingWatchdog?.cancel()
-                    case .buffering:
-                        // 直播流在分片边界会反复 buffering。已经出过画面就不要再转圈，
-                        // 否则用户看到的就是「画面在播，中间一直有个加载圈」（实测反馈）。
-                        if !sawPlaybackState { loading = true }
-                    case .failed:
-                        // 交给 AVPlayer 兜底，转圈改由那条路径控制
-                        loadingWatchdog?.cancel()
-                        // R08：VLC 起不来就退回 AVPlayer，别让用户卡死。
-                        // 这里只置位，真正的取地址在 onChange 里跑。
-                        fallbackRequested = true
-                    }
+                    handleVLCState(st, epoch: epoch, channelId: channelId)
                 }
             }
             // 必须显式撑满：UIViewRepresentable 默认按 UIView 的理想尺寸布局，
@@ -409,18 +418,33 @@ struct PlayerView: View {
         VStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 36)).foregroundColor(.orange)
+                .accessibilityHidden(true)
             Text(err)
                 .foregroundColor(.white)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
-            // 降级全失败了给一条"再试一次"的路，否则用户只能杀进程
-            if !loading {
-                Button("重试") {
-                    Task { await start() }
+            HStack(spacing: 24) {
+                // 降级全失败了给一条"再试一次"的路，否则用户只能杀进程
+                if !loading {
+                    Button("重试") {
+                        start()
+                    }
+                    .foregroundColor(Color(red: 0.176, green: 0.831, blue: 0.749))
+                    .accessibilityLabel("重试播放")
                 }
-                .foregroundColor(Color(red: 0.176, green: 0.831, blue: 0.749))
+                // 错误层可关闭，用户可选择不重试、继续看节目单或换台
+                Button("关闭") {
+                    errorText = nil
+                }
+                .foregroundColor(.white.opacity(0.85))
+                .accessibilityLabel("关闭错误提示")
             }
+            .padding(.top, 4)
         }
+        .padding(.vertical, 16)
+        .background(Color.black.opacity(0.55))
+        .cornerRadius(12)
+        .padding(.horizontal, 16)
     }
 
     /// 切换全屏：既改布局，也尽量真的转屏。
@@ -437,7 +461,7 @@ struct PlayerView: View {
             scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
             scene.requestGeometryUpdate(
                 .iOS(interfaceOrientations: wantLandscape ? .landscapeRight : .portrait)) { error in
-                NSLog("LITV: 转屏失败 \(error.localizedDescription)")
+                LITVLog.debug(LITVLog.player, "转屏失败 \(error.localizedDescription)")
             }
         }
     }
@@ -654,6 +678,31 @@ struct PlayerView: View {
         paused.toggle()
     }
 
+    /// 音频中断开始（来电/闹钟/Siri）：只暂停，记住中断前在播。
+    private func handleAudioInterruptionBegan() {
+        guard !paused, usingVLC || player != nil else { return }
+        pausedByInterruption = true
+        if let p = player {
+            p.pause()
+        } else {
+            vlc.pause()
+        }
+        paused = true
+    }
+
+    /// 音频中断结束：按中断前状态恢复；中断前本来就是暂停的则不自动播放。
+    private func handleAudioInterruptionEnded() {
+        guard pausedByInterruption else { return }
+        pausedByInterruption = false
+        paused = false
+        if let p = player {
+            p.play()
+        } else {
+            // VLCControl.togglePause 在已暂停时会恢复播放
+            vlc.togglePause()
+        }
+    }
+
     private func toggleMute() {
         muted.toggle()
         if let p = player {
@@ -663,45 +712,52 @@ struct PlayerView: View {
         }
     }
 
-    /// 从节目单某一档发起回看。
+    /// 从节目单某一档发起时移。
     ///
     /// 与 Android 手机页的 `PhoneHomeActivity.openReplayFor` 一致：服务端的时移接口是**按整台**给地址
-    /// （`/api/v1/tv/timeshift/{id}`，不带节目时间），所以这里等于"从这档节目处
-    /// 发起回看"，实际播放的是该台时移缓冲的起点，不按节目精确定位。
+    /// （`/api/v1/tv/timeshift/{id}`，不带节目时间），所以这里播放的是该台时移缓冲的起点，
+    /// **不是该档节目的精确回看**。文案必须准确说明，别让用户以为能跳到节目开头。
     private func replayProgram(_ p: EpgProgram) async {
-        gestureTip = "回看：\(p.title)"
+        gestureTip = "时移：\(p.title)（从时移缓冲起点播放）"
         await startTimeshift()
     }
 
-    /// 开始回看（时移）。服务端没开时移时给一句提示，不改播放状态。
+    /// 开始时移。服务端没开时移时给一句提示，不改播放状态。
     private func startTimeshift() async {
+        let epoch = playEpoch
+        let channelId = active.id
         do {
-            let info = try await session.api.timeshift(channelId: active.id)
+            let info = try await session.api.timeshift(channelId: channelId)
+            guard epoch == playEpoch, active.id == channelId else { return }
             guard info.enabled, let u = session.api.url(info.url) else {
                 gestureTip = "这个台没有时移（服务端未开启或频道不支持）"
                 return
             }
             timeshiftURL = u
-            await start()
+            start()
         } catch {
+            guard epoch == playEpoch, active.id == channelId else { return }
             gestureTip = "时移失败：\(error.localizedDescription)"
         }
     }
 
     private func switchBy(_ delta: Int) {
         // 逐台切换：在当前全部频道里前后移动（与 Android 手机端一致）。
-        // 曾经有过「只在当前分组内循环」的分支，但播放页的分组选择器早已不可达、
-        // 那个分组状态从不被赋值，过滤从未生效，故连同该状态一并删除（见 git 历史）。
         let list = session.channels
         guard !list.isEmpty else { return }
         let i = list.firstIndex(where: { $0.id == active.id }) ?? 0
         let n = ((i + delta) % list.count + list.count) % list.count
-        player?.pause()
-        player = nil
-        avWatcher?.stop()
-        avWatcher = nil
-        // 换台就不再是回看
+        guard list[n].id != active.id else { return }
+        // 切台立即停止旧 VLC / 旧 AVPlayer，并作废旧请求与所有迟到回调；
+        // 不等 onChange/start() 下一帧，避免旧流继续出声。
+        playEpoch += 1
+        playTask?.cancel()
+        playTask = nil
+        stopCurrentPlayback()
+        // 换台就不再是时移
         timeshiftURL = nil
+        paused = false
+        errorText = nil
         // 复用同一个页面：改 switched 后由 onChange 重新起播
         switched = list[n]
     }
@@ -731,18 +787,46 @@ struct PlayerView: View {
     }
 
     /// 按天重新拉节目单。day 是相对今天的偏移。
+    ///
+    /// 用服务端 `EpgResponse.day_start/day_end`（服务端按时区算好的左闭右开窗口）
+    /// 过滤本地 XMLTV；服务端没给边界时才退回设备本地日历。
+    /// 快速连点日期用 token 丢弃旧响应。
     private func loadEpg(day: Int) async {
+        epgLoadToken += 1
+        let token = epgLoadToken
+        let epoch = playEpoch
+        let channelId = active.id
         epgTip = nil
-        // 本地节目单优先（服务端只给 xmltv 地址，epg_programs 在 edge 上是空的）
-        let local = EpgStore.shared.programs(channel: active, dayOffset: day) ?? []
-        let list = local.isEmpty
-            ? ((try? await session.api.epg(channelId: active.id, day: day)) ?? [])
-            : local
+        var response: EpgResponse?
+        do {
+            response = try await session.api.epgResponse(channelId: channelId, day: day)
+        } catch {
+            response = nil
+        }
+        guard token == epgLoadToken, epoch == playEpoch, active.id == channelId else { return }
+        var list: [EpgProgram] = []
+        if let r = response {
+            if r.dayStart > 0 && r.dayEnd > r.dayStart {
+                epgBounds[day] = (r.dayStart, r.dayEnd)
+            }
+            list = r.programs
+        }
+        if list.isEmpty {
+            list = localEpg(day: day)
+        }
         programs = list
         epgDay = day
         if list.isEmpty {
             epgTip = "这一天没有节目单（该频道可能未关联 EPG）"
         }
+    }
+
+    /// 本地 XMLTV 中某天的节目（带上服务端日边界，如已获取）。
+    private func localEpg(day: Int) -> [EpgProgram] {
+        let b = epgBounds[day]
+        return EpgStore.shared.programs(
+            channel: active, dayOffset: day,
+            dayStart: b?.start ?? 0, dayEnd: b?.end ?? 0) ?? []
     }
 
     private func addReminder(_ p: EpgProgram) async {
@@ -769,13 +853,133 @@ struct PlayerView: View {
 
     // ---------------------------------------------------------------- 播放
 
-    private func start() async {
-        // 防连点：重试按钮连按会并发跑多个 start()，互相覆盖 player/loading → 界面卡死。
-        // 但上一次卡住（网络超时）时不能把重试也锁死，超过 20 秒自动放行。
-        if starting && Date().timeIntervalSince(startAt) < 20 { return }
-        starting = true
-        startAt = Date()
-        defer { starting = false }
+    /// 上报当前观看会话的 stop（离开/退后台）。幂等：同一会话只报一次。
+    private func reportStop() {
+        guard startReported, let t0 = playStartedAt else { return }
+        startReported = false
+        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+        let ch = active.id
+        let p = playKind, e = usingVLC ? "vlc" : "avplayer"
+        Task { await session.api.reportStats(
+            channelId: ch, event: "stop", watchMs: ms, path: p, engine: e) }
+    }
+
+    /// 立即停掉旧播放器与观察者（切台/重试/销毁共用）。
+    private func stopCurrentPlayback() {
+        loadingWatchdog?.cancel()
+        loadingWatchdog = nil
+        avWatcher?.stop()
+        avWatcher = nil
+        if let p = player {
+            p.pause()
+            p.replaceCurrentItem(with: nil)
+        }
+        player = nil
+        // 显式停旧 VLC（VLCPlayerView 的 dismantle 也会停，这里保证立即静音）
+        vlc.stop()
+        usingVLC = false
+        playURL = nil
+        paused = false
+        bufferingSince = nil
+    }
+
+    /// 起播 watchdog：只在「播放器毫无回调」时报超时。
+    ///
+    /// 修复审计 P1-3：旧实现固定 8 秒后无条件收圈并判超时，持续 buffering
+    /// （每个分片都在回调 .buffering）会被误报。现在：
+    ///   · 任意 VLC 回调（含 .buffering）刷新 lastStateAt，watchdog 自然重新计时；
+    ///   · 收到过回调（sawPlaybackState == true）说明「仍在缓冲」，只继续等不报错；
+    ///   · 从未收到任何回调且静默 8 秒 → 判定无响应，报错并给重试入口。
+    private func armWatchdog(epoch: Int, channelId: Int64) {
+        loadingWatchdog?.cancel()
+        loadingWatchdog = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, epoch == playEpoch, active.id == channelId else { return }
+                guard loading else { return }
+                let quiet = Date().timeIntervalSince(lastStateAt)
+                if quiet < 8 { continue }
+                if sawPlaybackState {
+                    // 仍在缓冲（收到过状态回调）：继续等；
+                    // 但 30 秒完全没有新的状态回调视为卡死，仍给重试入口。
+                    if quiet < 30 { continue }
+                    loading = false
+                    if errorText == nil {
+                        errorText = "缓冲超时：30 秒没有收到播放器状态更新。\n"
+                            + "可能是源站卡顿、线路已失效，或网络不稳定。"
+                    }
+                    return
+                }
+                loading = false
+                if errorText == nil {
+                    errorText = "起播超时：8 秒内播放器没有任何响应。\n"
+                        + "可能是源站不可达、线路已失效，或服务端未启用转封装。"
+                }
+                return
+            }
+        }
+    }
+
+    /// 真正开始播放的瞬间重置状态时钟并重装 watchdog：
+    /// `session.api.play` 的网络耗时不应算进「播放器无响应」的 8 秒。
+    private func beginPlayback(epoch: Int, channelId: Int64) {
+        lastStateAt = Date()
+        bufferingSince = nil
+        armWatchdog(epoch: epoch, channelId: channelId)
+    }
+
+    /// VLC 状态回调统一处理（已切回主线程）。epoch/channelId 不匹配的旧回调直接丢弃。
+    private func handleVLCState(_ st: VLCPlaybackState, epoch: Int, channelId: Int64) {
+        guard epoch == playEpoch, active.id == channelId else { return }
+        // 任意 VLC 回调（含 buffering）都说明播放器有响应：刷新时间戳并重算 watchdog
+        lastStateAt = Date()
+        switch st {
+        case .playing:
+            sawPlaybackState = true
+            bufferingSince = nil
+            loading = false
+            // 之前回调过失败又成功出画时，错误层必须收起
+            errorText = nil
+            loadingWatchdog?.cancel()
+            loadingWatchdog = nil
+        case .buffering:
+            // 直播流在分片边界会反复 buffering。已经出过画面就不要再转圈，
+            // 否则用户看到的就是「画面在播，中间一直有个加载圈」（实测反馈）。
+            // 首次 buffering 说明播放器确实响应了：记录状态、保持转圈等首帧；
+            // 时间戳已在函数开头刷新，watchdog 会按「仍在缓冲」规则重新计时。
+            if !sawPlaybackState {
+                if bufferingSince == nil { bufferingSince = Date() }
+                sawPlaybackState = true
+                loading = true
+            }
+        case .failed(let message):
+            loadingWatchdog?.cancel()
+            loadingWatchdog = nil
+            sawPlaybackState = true
+            // 时移失败只报错，绝不降级去拉直播地址（否则用户点的时移会静默变成直播）
+            if timeshiftURL != nil {
+                loading = false
+                errorText = message + "\n时移（回看）播放失败，未自动切到直播。"
+                return
+            }
+            // R08：VLC 起不来就退回 AVPlayer。只置位，真正的取地址在 onChange 里跑。
+            fallbackRequested = true
+        }
+    }
+
+    /// 启动一次新的起播（同步入口）：
+    /// 递增 epoch → 取消旧任务 → 停旧播放器 → 异步取地址。
+    /// 取代旧的 `starting` 布尔锁（布尔锁只能防重入，挡不住迟到响应覆盖新台）。
+    private func start() {
+        playEpoch += 1
+        let epoch = playEpoch
+        let channelId = active.id
+
+        playTask?.cancel()
+        playTask = nil
+        stopCurrentPlayback()
+        loadingWatchdog?.cancel()
+        loadingWatchdog = nil
 
         // 冷启动时 lastChannel 已经从 UserDefaults 恢复，PlayerView 立刻 onAppear 起播，
         // 但此时 bootstrap 还没回来 —— session.clientParse 仍是 false，会走 /tv/play。
@@ -796,42 +1000,36 @@ struct PlayerView: View {
         fallbackInFlight = false
         // 换台/重试时清掉上一次的降级请求，否则新旧两个标志会互相打架
         fallbackRequested = false
-        // 换台就重新计"有没有收到过状态回调"，并摘掉上一个 item 的观察
+        // 换台就重新计"有没有收到过状态回调"
         sawPlaybackState = false
-        avWatcher?.stop()
-        avWatcher = nil
-        // 节目单先拉：它和播放是两件独立的事。
-        // 之前放在播放成功之后，一旦取流失败（或 VLC 卡住不回调），
-        // 节目单就永远是空的——用户看到的就是"视频里没有节目单"。
+        bufferingSince = nil
+        lastStateAt = Date()
+        paused = false
+        pausedByBackground = false
+        pausedByInterruption = false
+        // 节目单先用本地缓存立即展示，网络刷新放到独立任务（不阻塞起播）
         epgDay = 0
-        let localNow = EpgStore.shared.programs(channel: active, dayOffset: 0) ?? []
-        programs = localNow.isEmpty
-            ? ((try? await session.api.epg(channelId: active.id)) ?? [])
-            : localNow
-
-        // 转圈兜底：VLC 的 .playing 回调在个别源/机型上可能一直不来，
-        // 那样中间的圈会永远转下去。这里加一个超时，到点无论如何都收起。
-        //
-        // 注意判据（改过一次的地方）：只有"**收到过状态回调**"或"已经起播"才允许静默收圈；
-        // 彻底没有回调说明播放器根本没反应，这时候必须给出原因 + 重试入口，
-        // 否则用户看到的就是永远黑屏、连按钮都没有。
-        loadingWatchdog?.cancel()
-        loadingWatchdog = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard !Task.isCancelled else { return }
-            guard loading else { return }   // 已经起播（.playing 会 cancel，这里再兜一层）
-            loading = false
-            if errorText == nil && !sawPlaybackState && player == nil {
-                errorText = "起播超时：8 秒内播放器没有任何响应。\n"
-                    + "可能是源站不可达、线路已失效，或服务端未启用转封装。"
-            }
+        programs = localEpg(day: 0)
+        epgLoadToken += 1
+        let epgToken = epgLoadToken
+        Task { @MainActor in
+            guard epgToken == epgLoadToken, epoch == playEpoch, active.id == channelId else { return }
+            await loadEpg(day: 0)
         }
+        armWatchdog(epoch: epoch, channelId: channelId)
+        playTask = Task { @MainActor in
+            await runStart(epoch: epoch, channelId: channelId)
+        }
+    }
 
+    /// 真正取地址并起播。每个 await 之后都必须校验 epoch/channelId。
+    private func runStart(epoch: Int, channelId: Int64) async {
+        func stillCurrent() -> Bool {
+            epoch == playEpoch && active.id == channelId && !Task.isCancelled
+        }
+        guard stillCurrent() else { return }
         do {
-            // R08：能选内核的是"实际能力"，不是请求参数。
-            //   有 VLCKit -> 尝试直连（省掉 NAS 中转），裸 TS 也能解；
-            //   没有 VLCKit -> 直接要 relay + HLS，AVPlayer 只认 HLS。
-            // 时移（回看）：地址由 /tv/timeshift 下发，直接播，不再请求 /tv/play
+            // 时移：地址由 /tv/timeshift 下发（裸 TS），直接播，不再请求 /tv/play
             if let ts = timeshiftURL {
                 playURL = ts
                 playUA = ""
@@ -842,79 +1040,73 @@ struct PlayerView: View {
                 if preferVLC {
                     usingVLC = true
                     player = nil
+                    beginPlayback(epoch: epoch, channelId: channelId)
                 } else if session.engineMode == "avplayer" {
                     // 强制 AVPlayer 时别把裸 TS 丢给它：那是一个永远转圈的黑屏，
                     // 用户根本看不出是设置选错了。
                     errorText = "时移（回看）是裸 TS 封装，AVPlayer 无法播放。\n"
                         + "请在设置里把「播放内核」改回「自动」。"
                     loading = false
+                    loadingWatchdog?.cancel()
                     return
                 } else {
                     usingVLC = false
-                    startAVPlayer(ts)
+                    startAVPlayer(ts, epoch: epoch, channelId: channelId)
                 }
                 return
             }
 
             // 客户端解析模式：地址就是本机解析出来的源地址，不请求 /tv/play。
-            // 服务端那边 D1 已经没有频道表了，走它只会拿到 404 或旧签名。
             if session.clientParse {
-                // client 模式下服务端存的地址是构建时抓的旧域名（可能已被污染），
-                // 本地表还没就绪时**不能**静默回落到 /tv/play —— 那只会抛一个
-                // 「A server with the specified hostname could not be found」，
-                // 让人以为是网络问题，其实是频道 id 对不上。
-                // 本地表还没就绪（源还在拉/解析）时**自动等**，最多 10 秒。
-                // 以前直接报「本地频道表还没就绪，稍等再点一次」——
-                // 用户第一次打开就撞上这个，还得手动重试一次（实测反馈）。
-                if ChannelStore.shared.url(of: active.id) == nil {
+                // 本地表还没就绪（源还在拉/解析）时自动等，最多 10 秒；
+                // 每一轮都校验 epoch，切台后立刻退出，不再空等。
+                if ChannelStore.shared.url(of: channelId) == nil {
                     for _ in 0..<20 {
-                        if ChannelStore.shared.url(of: active.id) != nil { break }
+                        guard stillCurrent() else { return }
+                        if ChannelStore.shared.url(of: channelId) != nil { break }
                         try? await Task.sleep(nanoseconds: 500_000_000)
                     }
                 }
-                guard let direct = ChannelStore.shared.url(of: active.id),
+                guard stillCurrent() else { return }
+                guard let direct = ChannelStore.shared.url(of: channelId),
                       let directURL = URL(string: direct) else {
-                    // 诊断：把 id、名字、本地表条目数摊出来。
-                    // 列表有频道但这里查不到，只有两种可能：
-                    //   ① 本地表还没就绪（urlCount = -1）
-                    //   ② active 是旧对象，id 与本地表对不上（urlCount > 0 但缺这个 id）
-                    errorText = "本地频道表未就绪\nid=\(active.id) · \(active.name)\n本地表 \(ChannelStore.shared.urlCount()) 条地址"
+                    errorText = "本地频道表未就绪\nid=\(channelId) · \(active.name)\n本地表 \(ChannelStore.shared.urlCount()) 条地址"
                     loading = false
+                    loadingWatchdog?.cancel()
                     return
                 }
-                let h = ChannelStore.shared.headers(of: active.id)
+                let h = ChannelStore.shared.headers(of: channelId)
                 playURL = directURL
                 playUA = h["User-Agent"] ?? ""
                 playHeaders = h.isEmpty ? ["User-Agent": "LITV/1.0 (iOS)"] : h
                 playMode = "direct"
-                // 本地源表只给地址，没有服务端的 kind。留空 = 不上报 path，
-                // 不要猜（猜错的 path 会污染 by_path 分组，比没有更难查）。
+                // 本地源表只给地址，没有服务端的 kind。留空 = 不上报 path，不要猜。
                 playKind = ""
                 if preferVLC {
                     usingVLC = true
                     player = nil
+                    beginPlayback(epoch: epoch, channelId: channelId)
                 } else {
                     usingVLC = false
-                    startAVPlayer(directURL)
+                    startAVPlayer(directURL, epoch: epoch, channelId: channelId)
                 }
-                await session.api.heartbeat(channelId: active.id)
+                await session.api.heartbeat(channelId: channelId)
                 return
             }
 
             let viaVLC = preferVLC
             let info = try await session.api.play(
-                channelId: active.id, streamId: streamId, direct: viaVLC)
+                channelId: channelId, streamId: streamId, direct: viaVLC)
+            guard stillCurrent() else { return }
             guard let u = session.api.url(info.url) else {
                 errorText = "播放地址无效"
                 loading = false
+                loadingWatchdog?.cancel()
                 return
             }
 
             // R08 的关键分支：只有**走 AVPlayer 这条路**才拒绝裸 TS。
             if viaVLC {
-                // VLC 路径：裸 TS 完全合法，不再在选内核之前拦一道。
-                // 服务端仍可能给 kind == "remux"（上游是裸 TS 且服务端配了 ffmpeg），
-                // 那只是表示 url 指向 remux.m3u8，VLC 一样能播，不需要区别对待。
                 playURL = u
                 playUA = info.ua
                 playHeaders = info.playHeaders(defaultUA: "LITV/1.0 (iOS)")
@@ -922,13 +1114,13 @@ struct PlayerView: View {
                 playKind = info.kind
                 usingVLC = true
                 player = nil
+                beginPlayback(epoch: epoch, channelId: channelId)
             } else {
                 // AVPlayer 路径：只接受 HLS。
-                // 走到这里说明已经带了 fmt=hls，服务端还是回 "ts"，
-                // 那就是 NAS 上没有可用的 ffmpeg（转封装不可用），这不是客户端能修的。
                 if info.kind == "ts" {
                     errorText = "该频道是裸 TS 源，而服务端未启用转封装（ffmpeg）。\n请管理员在 config.yaml 里配置 transcode.ffmpeg 后重启服务。"
                     loading = false
+                    loadingWatchdog?.cancel()
                     return
                 }
                 playURL = u
@@ -937,37 +1129,61 @@ struct PlayerView: View {
                 playMode = info.mode
                 playKind = info.kind
                 usingVLC = false
-                startAVPlayer(u)
+                startAVPlayer(u, epoch: epoch, channelId: channelId)
             }
 
-            // heartbeat 是 async 的，必须 await——Swift 里 async 函数不能"发了不管"
-            await session.api.heartbeat(channelId: active.id)
+            // heartbeat 是 async 的，必须 await；await 后不再写状态
+            await session.api.heartbeat(channelId: channelId)
         } catch {
+            // 被取消/被新一代取代的请求（如 URLSession.cancelled）绝不能覆盖新台状态
+            guard stillCurrent() else { return }
             errorText = error.localizedDescription
             loading = false
+            loadingWatchdog?.cancel()
+            loadingWatchdog = nil
         }
     }
 
     /// VLC 起播失败 -> 降级到 AVPlayer。
     ///
-    /// 必须重新向服务端要一次地址（relay + HLS），**不能复用** VLC 拿到的那个 URL：
-    /// 那个 URL 很可能是 direct 模式下的上游裸 TS 地址，
-    /// AVPlayer 既解不了裸 TS，也拿不到服务端的转封装。
+    /// 必须重新向服务端要一次地址（relay + HLS），**不能复用** VLC 拿到的那个 URL。
+    /// **时移模式下禁止降级**：降级请求 /tv/play 拿到的是直播地址，会让用户的
+    /// 回看静默变成直播（审计 P1-2）。时移失败只报错。
     private func fallbackToAVPlayer() async {
+        guard timeshiftURL == nil else {
+            loading = false
+            loadingWatchdog?.cancel()
+            loadingWatchdog = nil
+            if errorText == nil {
+                errorText = "时移（回看）播放失败，未自动切到直播。"
+            }
+            return
+        }
         if fallbackInFlight { return }
         fallbackInFlight = true
+        let epoch = playEpoch
+        let channelId = active.id
         usingVLC = false
+        vlc.stop()
         player?.pause()
         player = nil
         loading = true
         errorText = nil
+        sawPlaybackState = false
+        bufferingSince = nil
+        lastStateAt = Date()
+        loadingWatchdog?.cancel()
+        loadingWatchdog = nil
+        armWatchdog(epoch: epoch, channelId: channelId)
 
         do {
             let info = try await session.api.playForAVPlayer(
-                channelId: active.id, streamId: streamId)
+                channelId: channelId, streamId: streamId)
+            guard epoch == playEpoch, active.id == channelId else { return }
             guard let u = session.api.url(info.url) else {
                 errorText = "播放地址无效"
                 loading = false
+                loadingWatchdog?.cancel()
                 return
             }
             // 服务端没配 ffmpeg 时 relay 也只能给裸 TS，这时候降级没有意义，
@@ -975,6 +1191,7 @@ struct PlayerView: View {
             if info.kind == "ts" {
                 errorText = "VLC 播放失败，且服务端未启用转封装（ffmpeg），无法降级到 AVPlayer。\n请管理员在 config.yaml 里配置 transcode.ffmpeg 后重启服务。"
                 loading = false
+                loadingWatchdog?.cancel()
                 return
             }
             playURL = u
@@ -982,47 +1199,86 @@ struct PlayerView: View {
             playHeaders = info.playHeaders(defaultUA: "LITV/1.0 (iOS)")
             playMode = info.mode
             playKind = info.kind
-            startAVPlayer(u)
+            startAVPlayer(u, epoch: epoch, channelId: channelId)
         } catch {
+            guard epoch == playEpoch, active.id == channelId else { return }
             errorText = "VLC 播放失败，降级 AVPlayer 也没拿到地址：" + error.localizedDescription
             loading = false
+            loadingWatchdog?.cancel()
         }
     }
 
     /// AVPlayer 兜底路径（也是 VLCKit 不可用时的唯一路径）。
-    private func startAVPlayer(_ u: URL) {
-        let item: AVPlayerItem
-        // R09：AVPlayer 支持一次带多个自定义请求头。
-        // 以前只带 User-Agent，遇到校验 Referer / Origin 的源就 403。
-        // AVURLAssetHTTPHeaderFieldsKey 是 AVFoundation 未公开但长期稳定的用法。
-        var hdrs = playHeaders.filter { k, v in
-            !k.isEmpty && !v.isEmpty && !v.contains("\n") && !v.contains("\r")
+    /// 加载完成（readyToPlay）才收 loading 并上报 startup_ms；失败/断网由 watcher 处理。
+    private func startAVPlayer(_ u: URL, epoch: Int, channelId: Int64, retryStart: Int = 0) {
+        var hdrs: [String: String] = [:]
+        for (k, v) in playHeaders {
+            // 头名/头值里带换行会破坏 HTTP 请求（头注入 / 请求被拒），直接丢弃这一项
+            let badKey = k.isEmpty || k.contains("\n") || k.contains("\r")
+            let badValue = v.isEmpty || v.contains("\n") || v.contains("\r")
+            if !badKey && !badValue { hdrs[k] = v }
         }
         // 直播列表强制刷新：与 Android 的 prefs.hlsNoCache 对齐。
-        // 源 m3u8 带 max-age=86400、分片签名却几分钟就过期，CDN 会把过期列表
-        // 反复喂回来，分片请求拿到 0 字节 →「播一下卡一下」。
         // 只有 AVPlayer 这条路能带自定义头；VLCKit 只有 UA/Referer。
         if session.hlsNoCache { hdrs["Cache-Control"] = "no-cache" }
+        let item: AVPlayerItem
         if hdrs.isEmpty {
             item = AVPlayerItem(url: u)
         } else {
+            // AVURLAssetHTTPHeaderFieldsKey 是 AVFoundation 的私有但长期稳定的键
+            // （App Store 上也长期使用；无公开替代方案）。保留，勿改为公开 API 猜测。
             let asset = AVURLAsset(url: u, options: ["AVURLAssetHTTPHeaderFieldsKey": hdrs])
             item = AVPlayerItem(asset: asset)
         }
         let p = AVPlayer(playerItem: item)
-        // 失败必须能被看到：item.status 变 .failed（403/404、HLS 解析失败）和
-        // failedToPlayToEndTime（中途断开）两条路都要接住，否则就是"黑屏且无提示"。
+        p.isMuted = muted
+        // 失败必须能被看到：item.status 变 .failed 和 failedToPlayToEndTime 都要接住。
+        // 有限重试/退避/断网恢复在 AVPlayerWatcher 内实现，重试通过 onRetry 回调重建 AVPlayer。
         let watcher = AVPlayerWatcher()
-        watcher.watch(p) { reason in
-            errorText = reason
-            // 报错时一定要把转圈收掉：errorOverlay 的「重试」按钮条件是 if !loading，
-            // 忘了这一步等于报错但没有任何出口。
-            loading = false
-            loadingWatchdog?.cancel()
-        }
+        watcher.watch(p, onReady: { [epoch, channelId] in
+            Task { @MainActor in
+                guard epoch == playEpoch, active.id == channelId else { return }
+                sawPlaybackState = true
+                lastStateAt = Date()
+                bufferingSince = nil
+                loading = false
+                errorText = nil
+                loadingWatchdog?.cancel()
+                loadingWatchdog = nil
+            }
+        }, onFail: { [epoch, channelId] reason in
+            Task { @MainActor in
+                guard epoch == playEpoch, active.id == channelId else { return }
+                sawPlaybackState = true
+                lastStateAt = Date()
+                errorText = reason
+                // 报错时一定要把转圈收掉：errorOverlay 的「重试」按钮条件是 if !loading
+                loading = false
+                loadingWatchdog?.cancel()
+                loadingWatchdog = nil
+            }
+        }, onRetry: { [epoch, channelId] attempt in
+            Task { @MainActor in
+                guard epoch == playEpoch, active.id == channelId, timeshiftURL == nil else { return }
+                LITVLog.info(LITVLog.player, "AVPlayer 第 \(attempt) 次重试")
+                avWatcher?.stop()
+                avWatcher = nil
+                player?.pause()
+                player = nil
+                loading = true
+                errorText = nil
+                sawPlaybackState = false
+                bufferingSince = nil
+                lastStateAt = Date()
+                startAVPlayer(u, epoch: epoch, channelId: channelId, retryStart: attempt)
+            }
+        }, retryStart: retryStart)
         avWatcher = watcher
+        lastStateAt = Date()
+        armWatchdog(epoch: epoch, channelId: channelId)
         p.play()
         player = p
-        loading = false
+        // 注意：这里不再立即 loading = false；由 watcher 的 onReady 在
+        // readyToPlay 后才收圈并触发 startup_ms 上报。
     }
 }

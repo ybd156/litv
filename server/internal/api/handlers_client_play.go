@@ -119,7 +119,7 @@ func (a *API) tvPlay(w http.ResponseWriter, r *http.Request) {
 			"mode":      "direct",
 			"url":       directURL,
 			"ua":        st.UserAgent(),
-			"headers":   st.Headers(),
+			"headers":   a.streamHeaders(id, st),
 			"expires":   exp,
 			"stream_id": st.ID,
 			"proxy":     proxied,

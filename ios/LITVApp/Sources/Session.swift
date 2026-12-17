@@ -24,9 +24,11 @@ final class Session: ObservableObject {
     /// 用户得每次手动去频道页点一遍（Android 端是记住的）。
     @Published var lastChannel: Channel? {
         didSet {
-            guard let ch = lastChannel else { return }
-            if let d = try? JSONEncoder().encode(ch) {
+            if let ch = lastChannel, let d = try? JSONEncoder().encode(ch) {
                 defaults.set(d, forKey: "lastChannel")
+            } else if lastChannel == nil {
+                // 解绑/换服务器时清掉磁盘上的 lastChannel，否则下次冷启动会恢复旧服务器的台。
+                defaults.removeObject(forKey: "lastChannel")
             }
         }
     }
@@ -104,7 +106,7 @@ final class Session: ObservableObject {
         loadToken: () -> String = CredentialStore.loadToken,
         saveToken: @escaping (String) -> Bool = CredentialStore.saveToken,
         clearToken: @escaping () -> Void = CredentialStore.clearToken,
-        loadDeviceKey: @escaping () -> String = CredentialStore.loadDeviceKey,
+        loadDeviceKey: @escaping () -> String = { CredentialStore.loadDeviceKey() ?? "" },
         approvalPause: @escaping @Sendable () async throws -> Void = {
             try await Task.sleep(nanoseconds: 3_000_000_000)
         }
@@ -135,6 +137,8 @@ final class Session: ObservableObject {
     private lazy var cachedDeviceKey: String = loadDeviceKey()
     var deviceKey: String { cachedDeviceKey }
     var api: ApiClient { ApiClient(base: serverBase, token: token, transport: transport) }
+    /// 供 ChannelStore 等复用同一个会话 transport（测试里是可注入的 URLSession）。
+    var httpTransport: URLSession { transport }
 
     func requestPlay(_ ch: Channel) {
         lastChannel = ch
@@ -193,6 +197,11 @@ final class Session: ObservableObject {
     func register(code: String?) async -> Bool {
         epoch += 1
         let mine = epoch
+        // fail-closed：Keychain 读取失败时 deviceKey 为空，绝不用空 key/新 key 去注册
+        guard !deviceKey.isEmpty else {
+            errorText = "设备标识读取失败（系统钥匙串不可用），请重试或重启后重新绑定"
+            return false
+        }
         // 快照本次请求的地址与凭据：await 期间 sessionBase/token 可能被改。
         let client = api
         do {
@@ -290,12 +299,15 @@ final class Session: ObservableObject {
 
     private func applyBootstrap(_ b: Bootstrap) {
         epgUrl = b.epgUrl
+        // 服务端下发的设备配置：只在本机没有用户显式保存过设置时生效（不覆盖用户手选）。
+        applyDeviceConfig(b.device.config)
         // 客户端解析模式：频道列表由客户端自己拉源解析（服务端 D1 不存频道表）
         clientParse = b.clientParse != 0
+        let mine = epoch
         // 拿到地址就后台拉一次：不阻塞界面，解析完本地就有节目单了。
         // 就绪后重算「正在播」——client 模式下服务端不下发 b.now，不补就是空的。
         EpgStore.shared.ensure(url: b.epgUrl) { [weak self] in
-            guard let self else { return }
+            guard let self, mine == self.epoch else { return }
             self.refreshNowFromEpg()
             // 通知播放页重算节目单（它不会自己发现 EPG 好了）
             self.epgVersion += 1
@@ -315,7 +327,7 @@ final class Session: ObservableObject {
         // iOS 目前没有设备级 dl_key，服务端会下发明文信封（v=0），decrypt 直接返回。
         if clientParse {
             ChannelStore.shared.load(session: self, dlKey: "") { [weak self] parsed in
-                guard let self else { return }
+                guard let self, mine == self.epoch else { return }
                 guard let p = parsed else {
                     // 失败必须说出来：以前静默 return，表现是
                     // 「列表有频道、点播报本地表未就绪」，完全看不出原因。
@@ -420,7 +432,29 @@ final class Session: ObservableObject {
         favorites = []
         nowTitles = [:]
         lastChannel = nil
+        defaults.removeObject(forKey: "lastChannel")
         playRequest = nil
+    }
+
+    /// 把服务端 DeviceConfig 应用到本机设置。只填「本机还没存过」的项：
+    /// 用户在设置页手动选过之后本地已有值，服务端下发的默认值不再覆盖用户选择。
+    private func applyDeviceConfig(_ cfg: DeviceConfig?) {
+        guard let cfg = cfg else { return }
+        if defaults.object(forKey: "decodeMode") == nil,
+           ["auto", "hard", "soft"].contains(cfg.decode) {
+            decodeMode = cfg.decode
+        }
+        if defaults.object(forKey: "bufferMs") == nil, cfg.bufferMs >= 0 {
+            bufferMs = cfg.bufferMs
+        }
+        if defaults.object(forKey: "engineMode") == nil,
+           ["auto", "vlc", "avplayer"].contains(cfg.engine) {
+            engineMode = cfg.engine
+        }
+        if ["auto", "16:9", "4:3", "fill", "zoom"].contains(cfg.aspect),
+           defaults.object(forKey: "litv.aspect") == nil {
+            defaults.set(cfg.aspect, forKey: "litv.aspect")
+        }
     }
 
     func channels(in group: String?) -> [Channel] {

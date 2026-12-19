@@ -451,8 +451,8 @@ onBeforeUnmount(() => {
 .coverage-warn {
   margin: 0 0 8px;
   padding: 6px 10px;
-  border-radius: 6px;
-  background: rgba(250, 173, 20, 0.12);
+  border-radius: 2px;
+  background: rgba(201, 122, 30, 0.12);
   color: #d48806;
   font-size: 12px;
 }
@@ -462,7 +462,7 @@ onBeforeUnmount(() => {
   align-items: center;
   padding: 2px 8px 6px;
   font-size: 11.5px;
-  color: #6b7681;
+  color: #6c746d;
 }
 .list-summary .shown {
   color: #4f9a8f;
@@ -471,7 +471,7 @@ onBeforeUnmount(() => {
   padding: 24px 8px;
   text-align: center;
   font-size: 12.5px;
-  color: #8b949e;
+  color: #6c746d;
 }
 .no-match p {
   margin: 0 0 8px;
@@ -479,30 +479,30 @@ onBeforeUnmount(() => {
 .link-btn {
   padding: 2px 6px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 2px;
   background: transparent;
-  color: #2dd4bf;
+  color: #2f8a5b;
   font: inherit;
   cursor: pointer;
 }
 .link-btn:hover {
-  background: #2dd4bf18;
+  background: #5ee08a18;
 }
 .more-ch {
   width: 100%;
   margin-top: 8px;
   padding: 7px 8px;
-  border: 1px dashed #2a3440;
-  border-radius: 7px;
+  border: 1px dashed #cfd8d2;
+  border-radius: 2px;
   background: transparent;
-  color: #8b949e;
+  color: #6c746d;
   font-size: 12px;
   cursor: pointer;
 }
 .more-ch:hover {
-  color: #c9d1d9;
-  border-color: #3b4856;
-  background: #1c232c;
+  color: #3f4944;
+  border-color: #3f4944;
+  background: #ffffff;
 }
 .live {
   display: flex;
@@ -522,7 +522,7 @@ onBeforeUnmount(() => {
 .channels {
   overflow-y: auto;
   background: var(--litv-panel, #151a21);
-  border-radius: 10px;
+  border-radius: 2px;
   padding: 8px;
   min-height: 0;
 }
@@ -534,7 +534,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: #8b949e;
+  color: #6c746d;
   padding: 6px 8px;
 }
 .ch {
@@ -544,26 +544,26 @@ onBeforeUnmount(() => {
   width: 100%;
   padding: 7px 8px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 2px;
   background: transparent;
-  color: #c9d1d9;
+  color: #3f4944;
   font-size: 13px;
   text-align: left;
   cursor: pointer;
 }
 .ch:hover {
-  background: #1c232c;
+  background: #ffffff;
 }
 .ch:focus-visible,
 .more-ch:focus-visible,
 .link-btn:focus-visible,
 .ctl:focus-visible {
-  outline: 2px solid #35c7e6;
+  outline: 2px solid #176b55;
   outline-offset: 2px;
 }
 .ch.active {
-  background: #2dd4bf22;
-  color: #2dd4bf;
+  background: #5ee08a22;
+  color: #2f8a5b;
 }
 .ch img {
   width: 22px;
@@ -579,7 +579,7 @@ onBeforeUnmount(() => {
 }
 .ch .badge {
   font-size: 11px;
-  color: #2dd4bf;
+  color: #2f8a5b;
   opacity: 0.8;
 }
 
@@ -601,7 +601,7 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 0;
   background: #000;
-  border-radius: 10px;
+  border-radius: 2px;
   overflow: hidden;
 }
 .stage video {
@@ -627,7 +627,7 @@ onBeforeUnmount(() => {
   padding: 0 24px;
 }
 .overlay.err {
-  color: #ff8f88;
+  color: #b8452f;
   font-size: 13px;
   line-height: 1.6;
   background: #000000aa;
@@ -641,11 +641,11 @@ onBeforeUnmount(() => {
 }
 .ph-title {
   font-size: 15px;
-  color: #c9d1d9;
+  color: #3f4944;
 }
 .ph-desc {
   font-size: 12px;
-  color: #8b949e;
+  color: #6c746d;
 }
 
 /* 悬浮控制条 */
@@ -676,12 +676,12 @@ onBeforeUnmount(() => {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #f85149;
-  box-shadow: 0 0 6px #f85149;
+  background: #b8452f;
+  box-shadow: 0 0 6px #b8452f;
 }
 .cname {
   font-size: 13px;
-  color: #e6edf3;
+  color: #1a1c1a;
   max-width: 50%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -693,10 +693,10 @@ onBeforeUnmount(() => {
   justify-content: center;
   border: 0;
   background: #ffffff14;
-  color: #e6edf3;
+  color: #1a1c1a;
   width: 30px;
   height: 30px;
-  border-radius: 7px;
+  border-radius: 2px;
   cursor: pointer;
   padding: 0;
 }
@@ -720,11 +720,11 @@ onBeforeUnmount(() => {
 }
 .meta .now {
   font-size: 15px;
-  color: #e6edf3;
+  color: #1a1c1a;
 }
 .meta .hint {
   font-size: 12px;
-  color: #8b949e;
+  color: #6c746d;
 }
 
 /* ---------------- 窄屏适配 ----------------

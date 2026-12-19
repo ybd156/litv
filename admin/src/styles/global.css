@@ -1,13 +1,46 @@
 :root {
-  color-scheme: dark;
-  --litv-bg: #0d1216;
-  --litv-panel: #151d23;
-  --litv-border: #1f2a32;
-  --litv-text: #e6edf2;
-  --litv-muted: #7f8f9b;
-  --litv-brand: #1fa2c0;
-  --litv-brand-soft: rgba(31, 162, 192, 0.14);
-  --litv-danger: #e4635c;
+  color-scheme: light;
+
+  /* 方向 1 · 安静工作台 */
+  --litv-bg: #f3f5f2;
+  --litv-bg-2: #eef3ef;
+  --litv-panel: #ffffff;
+  --litv-panel-2: #f7f9f7;
+  --litv-panel-3: #eef3ef;
+  --litv-border: #e4e9e5;
+  --litv-border-strong: #d2dbd4;
+  --litv-text: #1a1c1a;
+  --litv-text-2: #3f4944;
+  --litv-muted: #6c746d;
+  --litv-brand: #176b55;
+  --litv-brand-hover: #1f8066;
+  --litv-brand-pressed: #11513f;
+  --litv-brand-soft: #e6f1ec;
+  --litv-brand-softer: #f0f6f2;
+  --litv-brand-ink: #ffffff;
+  --litv-success: #2f8a5b;
+  --litv-success-soft: #e6f3ec;
+  --litv-warning: #9a5a12;
+  --litv-warning-soft: #fdf0df;
+  --litv-danger: #b8452f;
+  --litv-danger-soft: #fbeae6;
+  --litv-info: #3c6e8a;
+  --litv-info-soft: #eaf2f6;
+  --litv-ink: #1a1c1a;
+
+  --litv-radius: 20px;
+  --litv-radius-md: 16px;
+  --litv-radius-sm: 12px;
+  --litv-radius-xs: 10px;
+  --litv-shadow-sm: 0 1px 2px rgba(15, 40, 30, 0.03), 0 12px 28px -22px rgba(15, 40, 30, 0.16);
+  --litv-shadow-md: 0 2px 4px rgba(15, 40, 30, 0.04), 0 20px 44px -26px rgba(15, 40, 30, 0.16);
+
+  --litv-font-sans: 'PingFang SC', 'HarmonyOS Sans SC', 'MiSans', 'Noto Sans SC', 'Microsoft YaHei',
+    system-ui, -apple-system, sans-serif;
+  --litv-font-display: var(--litv-font-sans);
+  --litv-font-mono: 'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo,
+    monospace;
+  --litv-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 
 * {
@@ -22,13 +55,26 @@ body,
 }
 
 body {
-  background: var(--litv-bg);
+  background-color: var(--litv-bg);
+  background-image:
+    radial-gradient(900px 460px at 96% -12%, rgba(23, 107, 85, 0.06), transparent 64%),
+    radial-gradient(760px 420px at -8% 108%, rgba(201, 122, 30, 0.05), transparent 62%);
+  background-attachment: fixed;
   color: var(--litv-text);
-  font-family: 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', system-ui, -apple-system,
-    'Segoe UI', Roboto, sans-serif;
+  font-family: var(--litv-font-sans);
   font-size: 14px;
+  line-height: 1.6;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-family: var(--litv-font-display);
+  letter-spacing: -0.02em;
+  color: var(--litv-text);
 }
 
 button,
@@ -38,12 +84,17 @@ textarea {
   font: inherit;
 }
 
-::selection {
-  background: rgba(31, 162, 192, 0.35);
-  color: #f4fbfd;
+code,
+kbd,
+pre {
+  font-family: var(--litv-font-mono);
 }
 
-/* 键盘可达性：只对键盘焦点画明显轮廓，鼠标点击不出现多余描边 */
+::selection {
+  background: rgba(23, 107, 85, 0.18);
+  color: #0c2a21;
+}
+
 :where(a, button, [role='button'], [tabindex], input, select, textarea, summary):focus-visible {
   outline: 2px solid var(--litv-brand);
   outline-offset: 2px;
@@ -60,27 +111,32 @@ a {
   text-decoration: none;
 }
 
+a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(140, 160, 175, 0.28);
-  border-radius: 6px;
+  background: rgba(40, 56, 48, 0.18);
   border: 2px solid transparent;
   background-clip: content-box;
+  border-radius: 8px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(160, 185, 200, 0.45);
+  background: rgba(23, 107, 85, 0.36);
   background-clip: content-box;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 
-/* 通用小工具类，避免每个页面重复写 */
+/* ---------- 通用工具类 ---------- */
 .mono {
-  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+  font-family: var(--litv-font-mono);
   font-size: 12.5px;
 }
 
@@ -95,9 +151,11 @@ a {
 }
 
 .card-panel {
+  position: relative;
   background: var(--litv-panel);
   border: 1px solid var(--litv-border);
-  border-radius: 14px;
+  border-radius: var(--litv-radius);
+  box-shadow: var(--litv-shadow-sm);
 }
 
 .toolbar {
@@ -105,7 +163,7 @@ a {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 
 .toolbar .spacer {
@@ -115,34 +173,33 @@ a {
 .hint-text {
   font-size: 12.5px;
   color: var(--litv-muted);
-  line-height: 1.6;
+  line-height: 1.65;
 }
 
 .logo-thumb {
-  width: 38px;
-  height: 38px;
-  border-radius: 8px;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
   object-fit: cover;
-  background: #10171d;
+  background: var(--litv-panel-2);
   border: 1px solid var(--litv-border);
   display: block;
 }
 
 .logo-fallback {
-  width: 38px;
-  height: 38px;
-  border-radius: 8px;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: #10171d;
-  border: 1px solid var(--litv-border);
-  color: #4d5b66;
+  background: var(--litv-brand-soft);
+  border: 1px solid transparent;
+  color: var(--litv-brand);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 650;
 }
 
-/* 拖拽排序的视觉反馈 */
 tr.drag-over > td {
   box-shadow: inset 0 2px 0 var(--litv-brand);
 }
@@ -151,21 +208,171 @@ tr.dragging {
 }
 .drag-handle {
   cursor: grab;
-  color: #4f5f6b;
+  color: var(--litv-muted);
   display: inline-flex;
 }
 .drag-handle:active {
   cursor: grabbing;
 }
 
+/* ---------- Naive UI 统一到安静工作台 ---------- */
+.n-button {
+  --n-border-radius: 12px;
+  letter-spacing: 0.005em;
+}
+.n-button:not(.n-button--disabled) {
+  transition:
+    transform 150ms var(--litv-ease),
+    color 150ms var(--litv-ease),
+    background-color 150ms var(--litv-ease),
+    border-color 150ms var(--litv-ease),
+    box-shadow 150ms var(--litv-ease);
+}
+.n-button--primary-type:not(.n-button--disabled) {
+  box-shadow: 0 10px 20px -12px rgba(23, 107, 85, 0.6);
+}
+.n-button--primary-type:not(.n-button--disabled):active {
+  transform: translateY(1px);
+}
+.n-button--round {
+  padding-left: 16px;
+  padding-right: 16px;
+}
+
+.n-input,
+.n-base-selection,
+.n-input-number,
+.n-date-picker {
+  --n-border-radius: 12px;
+}
+
+.n-base-selection .n-base-selection-label,
+.n-input .n-input__border,
+.n-input .n-input__state-border {
+  border-radius: 12px;
+}
+
+.n-card {
+  border-radius: var(--litv-radius-md);
+}
+.n-card > .n-card-header {
+  border-bottom: 1px solid var(--litv-border);
+}
+
+.n-data-table {
+  --n-border-radius: 14px;
+}
+.n-data-table .n-data-table-th {
+  font-size: 12.5px;
+  font-weight: 600;
+}
 .n-data-table .n-data-table-td {
   vertical-align: middle;
 }
+.n-data-table .n-data-table-tr:hover .n-data-table-td {
+  background-color: #f4f8f5;
+}
 
-/* 触屏设备上的可点击行/按钮给足高度，避免误触 */
+.n-tabs .n-tabs-tab {
+  font-weight: 600;
+}
+.n-tabs .n-tabs-tab.n-tabs-tab--active {
+  color: var(--litv-brand);
+}
+.n-tabs .n-tabs-bar {
+  background-color: var(--litv-brand);
+  height: 2px;
+  border-radius: 2px;
+}
+.n-tabs .n-tabs-nav-scroll-content {
+  border-bottom-color: var(--litv-border);
+}
+
+.n-tag {
+  border-radius: 8px;
+}
+
+.n-modal-mask,
+.n-drawer-mask {
+  background-color: rgba(18, 28, 23, 0.34);
+}
+.n-dialog.n-modal,
+.n-modal > .n-card {
+  border: 1px solid var(--litv-border);
+  border-radius: var(--litv-radius);
+  box-shadow: 0 32px 80px -30px rgba(15, 30, 23, 0.45);
+}
+.n-dialog .n-dialog__title,
+.n-card-header__main {
+  font-family: var(--litv-font-sans);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.n-base-dropdown,
+.n-popover {
+  border-radius: 14px;
+  box-shadow: 0 20px 46px -24px rgba(15, 30, 23, 0.34);
+}
+
+.n-pagination .n-pagination-item {
+  border-radius: 10px;
+  font-size: 12.5px;
+}
+.n-pagination .n-pagination-item--active {
+  color: var(--litv-brand-ink);
+  background-color: var(--litv-brand);
+  border-color: var(--litv-brand);
+}
+
+.n-form-item .n-form-item-label {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--litv-text-2);
+}
+
+.n-alert {
+  border-radius: 14px;
+}
+
+/* 全局动效：只动 transform / opacity */
+@keyframes litv-blink {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.86);
+  }
+}
+
+@keyframes litv-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes litv-bar {
+  0%,
+  100% {
+    transform: scaleY(0.45);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+/* 触屏设备上的可点击控件给足高度 */
 @media (pointer: coarse) {
   .n-button {
-    min-height: 32px;
+    min-height: 38px;
   }
 }
 

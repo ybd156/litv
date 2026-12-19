@@ -29,7 +29,7 @@ function showFatal(detail: string): void {
   btn.textContent = '强制刷新'
   btn.setAttribute(
     'style',
-    'margin-left:12px;padding:2px 10px;border:0;border-radius:4px;cursor:pointer;background:#fff;color:#7f1d1d;font-weight:600',
+    'margin-left:12px;padding:2px 10px;border:0;border-radius: 2px;cursor:pointer;background:#fff;color:#7f1d1d;font-weight:600',
   )
   btn.onclick = () => {
     // 绕过缓存重新拉 index.html，旧分块不在时这是唯一出路

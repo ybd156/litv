@@ -467,10 +467,10 @@ onMounted(async () => {
 }
 :deep(.name-cell .nm) {
   font-weight: 500;
-  color: #e2ecf1;
+  color: #1a1c1a;
 }
 :deep(.name-cell .cnt) {
   font-size: 11.5px;
-  color: #6c7b86;
+  color: #6c746d;
 }
 </style>

@@ -617,7 +617,7 @@ const allColumns = computed<Record<string, DataTableColumns<Channel>[number]>>((
     width: 132,
     render: (row) =>
       row.epg_id
-        ? h('span', { class: 'mono', style: 'color:#8fb6c4' }, row.epg_id)
+        ? h('span', { class: 'mono', style: 'color:#6c746d' }, row.epg_id)
         : h(NTag, { size: 'small', bordered: false, type: 'warning' }, { default: () => '未匹配' }),
   },
   status: {
@@ -684,7 +684,7 @@ const columns = computed<DataTableColumns<Channel>>(() => {
   list.push({
     title: '操作',
     key: 'actions',
-    width: 168,
+    width: 204,
     fixed: 'right',
     render: (row) =>
       h(NSpace, { size: 2, wrap: false, align: 'center' }, {
@@ -1000,7 +1000,7 @@ onBeforeUnmount(() => {
               :row-props="rowProps"
               :pagination="pagination"
               :loading="loading"
-              :scroll-x="980"
+              :scroll-x="1140"
               :bordered="false"
               size="small"
               remote
@@ -1079,10 +1079,10 @@ onBeforeUnmount(() => {
 .client-parse-tip {
   margin: 0 0 12px;
   padding: 10px 14px;
-  border-radius: 8px;
-  border: 1px solid var(--n-border-color, #2b2b2b);
-  background: rgba(255, 193, 7, 0.08);
-  color: var(--n-text-color-2, #ddd);
+  border-radius: 2px;
+  border: 1px solid var(--n-border-color, #1a1c1a);
+  background: rgba(201, 122, 30, 0.08);
+      color: var(--n-text-color-2, #6c746d);
   font-size: 13px;
   line-height: 1.6;
 }
@@ -1095,7 +1095,7 @@ onBeforeUnmount(() => {
   width: 190px;
   flex: none;
   padding: 10px 8px;
-  border-radius: 14px;
+  border-radius: 2px;
   background: var(--litv-panel);
   border: 1px solid var(--litv-border);
   max-height: calc(100vh - 190px);
@@ -1115,7 +1115,7 @@ onBeforeUnmount(() => {
 }
 .g-title {
   font-size: 12px;
-  color: #6c7b86;
+  color: #6c746d;
   padding: 4px 10px 8px;
 }
 .g-item {
@@ -1126,21 +1126,21 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 8px 10px;
   border: none;
-  border-radius: 9px;
+  border-radius: 2px;
   background: transparent;
-  color: #a9b8c3;
+  color: #3f4944;
   font-size: 13px;
   cursor: pointer;
   text-align: left;
   font-family: inherit;
 }
 .g-item:hover {
-  background: rgba(31, 162, 192, 0.08);
+  background: rgba(23, 107, 85, 0.08);
   color: #d7e6ee;
 }
 .g-item.active {
-  background: rgba(31, 162, 192, 0.16);
-  color: #5fd3ea;
+  background: rgba(23, 107, 85, 0.16);
+  color: #176b55;
   font-weight: 600;
 }
 .g-name {
@@ -1148,7 +1148,7 @@ onBeforeUnmount(() => {
 }
 .g-count {
   font-size: 11.5px;
-  color: #6c7b86;
+  color: #6c746d;
   flex: none;
 }
 .g-item.active .g-count {
@@ -1156,7 +1156,7 @@ onBeforeUnmount(() => {
 }
 .g-empty {
   font-size: 12px;
-  color: #5f7280;
+  color: #6c746d;
   padding: 6px 10px;
   margin: 0;
 }
@@ -1171,21 +1171,21 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   padding: 9px 12px;
   margin-bottom: 10px;
-  border-radius: 11px;
-  background: rgba(31, 162, 192, 0.1);
-  border: 1px solid rgba(31, 162, 192, 0.28);
+  border-radius: 2px;
+  background: rgba(23, 107, 85, 0.1);
+  border: 1px solid rgba(23, 107, 85, 0.28);
 }
 .batch-bar .count {
   font-size: 12.5px;
   font-weight: 600;
-  color: #5fd3ea;
+  color: #176b55;
 }
 .batch-bar .spacer {
   flex: 1 1 auto;
 }
 .table-wrap {
   padding: 6px 6px 2px;
-  overflow: hidden;
+  overflow-x: auto;
 }
 :deep(.name-cell) {
   display: flex;
@@ -1194,11 +1194,11 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 :deep(.name-cell .nm) {
-  color: #e2ecf1;
+  color: #1a1c1a;
   font-weight: 500;
 }
 :deep(.name-cell .tid) {
-  color: #66757f;
+  color: #6c746d;
   font-size: 11px;
 }
 </style>

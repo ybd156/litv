@@ -196,8 +196,10 @@ function close(): void {
       </NFormItem>
 
       <NFormItem label="类型">
-        <NSelect v-model:value="form.type" :options="typeOptions" />
-        <p class="tip">{{ typeOptions.find((t) => t.value === form.type)?.tip }}</p>
+        <div class="field">
+          <NSelect v-model:value="form.type" :options="typeOptions" />
+          <p class="tip">{{ typeOptions.find((t) => t.value === form.type)?.tip }}</p>
+        </div>
       </NFormItem>
 
       <NFormItem label="地址" :feedback="errors.url" :validation-status="errors.url ? 'error' : undefined">
@@ -210,62 +212,69 @@ function close(): void {
       </NFormItem>
 
       <NFormItem label="User-Agent（可选）">
-        <NSelect
-          :value="form.user_agent || ''"
-          :options="uaPresets"
-          @update:value="(v: string) => (form.user_agent = v)"
-        />
-        <NInput
-          v-model:value="form.user_agent"
-          placeholder="留空用全局默认；源站校验 UA 时填这里"
-          style="margin-top: 8px"
-          maxlength="300"
-        />
-        <p class="tip">
-          很多源站会校验 UA：不带就返回 403 或空列表（表现为「导入 0 个频道」）。
-          填了之后，抓取源、服务端代理、客户端直连播放都会带这个 UA。
-        </p>
+        <div class="field">
+          <NSelect
+            :value="form.user_agent || ''"
+            :options="uaPresets"
+            @update:value="(v: string) => (form.user_agent = v)"
+          />
+          <NInput
+            v-model:value="form.user_agent"
+            placeholder="留空用全局默认；源站校验 UA 时填这里"
+            maxlength="300"
+          />
+          <p class="tip">
+            很多源站会校验 UA：不带就返回 403 或空列表（表现为「导入 0 个频道」）。
+            填了之后，抓取源、服务端代理、客户端直连播放都会带这个 UA。
+          </p>
+        </div>
       </NFormItem>
 
       <NFormItem label="启用">
-        <NSpace align="center" :size="10">
+        <div class="field">
+          <NSpace align="center" :size="10">
           <NSwitch v-model:value="form.enabled" />
           <span class="tip">关掉后不会自动刷新，但频道还在</span>
-        </NSpace>
+          </NSpace>
+        </div>
       </NFormItem>
 
       <NFormItem label="自动刷新">
-        <NSpace align="center" :size="10">
-          <NSwitch :value="autoRefresh" @update:value="toggleAutoRefresh" />
-          <span class="tip">
-            {{ autoRefresh ? '到点自动重抓' : '关闭：只在你点「刷新」时拉取' }}
-          </span>
-        </NSpace>
-        <NSpace v-if="autoRefresh" align="center" :size="10" style="margin-top: 8px">
-          <NInputNumber
-            v-model:value="form.refresh_interval_min"
-            :min="1"
-            :max="10080"
-            :step="30"
-            style="width: 180px"
-          >
-            <template #suffix>分钟</template>
-          </NInputNumber>
-          <span class="tip">建议：官方源 30~60，聚合源 1440（一天一次）</span>
-        </NSpace>
-        <p class="tip">
-          服务端每分钟检查一次，到点就把该源重抓一遍；抓完仍会按下发规则合并重复频道。
-        </p>
+        <div class="field">
+          <NSpace align="center" :size="10">
+            <NSwitch :value="autoRefresh" @update:value="toggleAutoRefresh" />
+            <span class="tip">
+              {{ autoRefresh ? '到点自动重抓' : '关闭：只在你点「刷新」时拉取' }}
+            </span>
+          </NSpace>
+          <NSpace v-if="autoRefresh" align="center" :size="10">
+            <NInputNumber
+              v-model:value="form.refresh_interval_min"
+              :min="1"
+              :max="10080"
+              :step="30"
+              style="width: 180px"
+            >
+              <template #suffix>分钟</template>
+            </NInputNumber>
+            <span class="tip">建议：官方源 30~60，聚合源 1440（一天一次）</span>
+          </NSpace>
+          <p class="tip">
+            服务端每分钟检查一次，到点就把该源重抓一遍；抓完仍会按下发规则合并重复频道。
+          </p>
+        </div>
       </NFormItem>
 
       <NFormItem label="播放链路">
-        <NSelect v-model:value="form.proxy_mode" :options="proxyModeOptions" />
-        <p class="tip">{{ proxyModeTip }}</p>
-        <p class="tip">
-          源站被运营商按域名阻断时才会用到。区别在于<strong>哪一段流量落在 NAS 上</strong>：
-          两种反代模式都只是把客户端和源站之间的一段换成服务端去连，
-          并不都是「所有流量经 NAS」。
-        </p>
+        <div class="field">
+          <NSelect v-model:value="form.proxy_mode" :options="proxyModeOptions" />
+          <p class="tip">{{ proxyModeTip }}</p>
+          <p class="tip">
+            源站被运营商按域名阻断时才会用到。区别在于<strong>哪一段流量落在 NAS 上</strong>：
+            两种反代模式都只是把客户端和源站之间的一段换成服务端去连，
+            并不都是「所有流量经 NAS」。
+          </p>
+        </div>
       </NFormItem>
     </NForm>
 
@@ -281,10 +290,17 @@ function close(): void {
 </template>
 
 <style scoped>
+.field {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 .tip {
-  margin: 6px 0 0;
+  margin: 0;
   font-size: 12px;
-  color: #74838e;
+  color: #6c746d;
   line-height: 1.5;
 }
 </style>

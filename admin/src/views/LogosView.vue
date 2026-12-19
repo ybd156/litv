@@ -355,7 +355,7 @@ const columns = computed<DataTableColumns<logosApi.LogoItem>>(() => [
               src: row.logo,
               alt: row.name,
               style:
-                'height:28px;width:auto;max-width:84px;object-fit:contain;border-radius:3px;' +
+                'height:28px;width:auto;max-width:84px;object-fit:contain;border-radius: 2px;' +
                 'background:rgba(255,255,255,0.04);display:block',
             })
           : h(
@@ -363,7 +363,7 @@ const columns = computed<DataTableColumns<logosApi.LogoItem>>(() => [
               {
                 style:
                   'display:inline-flex;align-items:center;justify-content:center;width:44px;height:28px;' +
-                  'font-size:12px;color:#6f8593;border-radius:3px;background:rgba(255,255,255,0.04)',
+                  'font-size:12px;color:#6c746d;border-radius: 2px;background:rgba(255,255,255,0.04)',
               },
               row.name.slice(0, 1),
             ),
@@ -412,7 +412,7 @@ const srcColumns = computed<DataTableColumns<logosApi.LogoSource>>(() => [
     minWidth: 240,
     ellipsis: { tooltip: true },
     // 同样必须内联样式：render 出来的节点不带 scoped 的 data-v
-    render: (row) => h('code', { style: 'font-size:12px;color:#8fa3b0' }, row.url_template),
+    render: (row) => h('code', { style: 'font-size:12px;color:#6c746d' }, row.url_template),
   },
   { title: '优先级', key: 'priority', width: 80 },
   { title: '命中', key: 'hit_count', width: 70 },
@@ -663,14 +663,14 @@ onUnmounted(() => {
 }
 .pi {
   font-size: 12.5px;
-  color: #8fa3b0;
+  color: #6c746d;
 }
 .pager {
   display: flex;
   justify-content: flex-end;
 }
 .muted {
-  color: #6f8593;
+  color: #6c746d;
 }
 .cardTitle {
   font-size: 13.5px;
@@ -679,11 +679,11 @@ onUnmounted(() => {
 .srcHint {
   margin-bottom: 8px;
   font-size: 12.5px;
-  color: #8fa3b0;
+  color: #6c746d;
 }
 .srcHint code {
   padding: 1px 4px;
-  border-radius: 3px;
+  border-radius: 2px;
   background: rgba(255, 255, 255, 0.06);
 }
 </style>

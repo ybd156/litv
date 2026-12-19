@@ -240,45 +240,45 @@ const columns: DataTableColumns<EpgSource> = [
   {
     title: '名称',
     key: 'name',
-    width: 220,
-    render: (row) => h('span', { style: 'color:#e2ecf1;font-weight:500' }, row.name),
+    width: 200,
+    render: (row) => h('span', { style: 'color:#1a1c1a;font-weight:500' }, row.name),
   },
   {
     title: '地址',
     key: 'url',
-    minWidth: 240,
+    minWidth: 180,
     ellipsis: { tooltip: true },
-    render: (row) => h('span', { class: 'mono', style: 'color:#8fb6c4' }, row.url),
+    render: (row) => h('span', { class: 'mono', style: 'color:#6c746d' }, row.url),
   },
   {
     title: '上次刷新',
     key: 'last_refresh_at',
-    width: 150,
+    width: 130,
     render: (row) =>
       h('span', { class: row.last_refresh_at ? '' : 'muted', title: fmtDateTime(row.last_refresh_at) }, timeAgo(row.last_refresh_at)),
   },
   {
     title: '频道数',
     key: 'channel_count',
-    width: 96,
+    width: 80,
     render: (row) => h('span', { class: 'mono' }, fmtCount(row.channel_count)),
   },
   {
     title: '节目条数',
     key: 'program_count',
-    width: 110,
+    width: 88,
     render: (row) => h('span', { class: 'mono' }, fmtCount(row.program_count)),
   },
   {
     title: '优先级',
     key: 'priority',
-    width: 90,
+    width: 70,
     render: (row) => h('span', { class: 'mono' }, String(row.priority ?? 0)),
   },
   {
     title: '状态',
     key: 'error',
-    minWidth: 200,
+    minWidth: 140,
     ellipsis: { tooltip: true },
     render: (row) =>
       row.error
@@ -288,7 +288,7 @@ const columns: DataTableColumns<EpgSource> = [
   {
     title: '操作',
     key: 'actions',
-    width: 190,
+    width: 172,
     fixed: 'right',
     render: (row) =>
       h(NSpace, { size: 4, wrap: false }, {
@@ -404,7 +404,7 @@ onMounted(() => {
           :columns="columns"
           :data="sources"
           :row-key="(row: EpgSource) => row.id"
-          :scroll-x="1180"
+          :scroll-x="1080"
           :bordered="false"
           size="small"
           striped
@@ -486,10 +486,10 @@ onMounted(() => {
   gap: 18px;
   padding: 8px 14px 10px;
   font-size: 12.5px;
-  color: var(--text-2, #8b949e);
+  color: var(--text-2, #6c746d);
 }
 .stats-bar b {
-  color: var(--text-1, #e6edf3);
+  color: var(--text-1, #1a1c1a);
   font-weight: 600;
 }
 .hits {
@@ -498,19 +498,19 @@ onMounted(() => {
 }
 .hit {
   padding: 8px 2px;
-  border-bottom: 1px solid rgba(139, 148, 158, 0.15);
+  border-bottom: 1px solid rgba(108, 116, 109, 0.15);
 }
 .hit-title {
-  color: #e2ecf1;
+  color: #1a1c1a;
   font-size: 13.5px;
 }
 .hit-meta {
   margin-top: 2px;
   font-size: 12px;
-  color: #8b949e;
+  color: #6c746d;
 }
 .muted {
-  color: #8b949e;
+  color: #6c746d;
   font-size: 13px;
 }
 .table-wrap {

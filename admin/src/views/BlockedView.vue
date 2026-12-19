@@ -275,12 +275,12 @@ onMounted(() => void run())
   gap: 8px;
   padding: 10px 12px;
   margin-bottom: 14px;
-  border-radius: 12px;
+  border-radius: 2px;
   font-size: 12.5px;
   line-height: 1.75;
   color: #9fb0bd;
-  background: rgba(31, 162, 192, 0.08);
-  border: 1px solid rgba(31, 162, 192, 0.22);
+  background: rgba(23, 107, 85, 0.08);
+  border: 1px solid rgba(23, 107, 85, 0.22);
 }
 .summary {
   display: flex;
@@ -311,7 +311,7 @@ onMounted(() => void run())
 }
 .sec-sub {
   font-size: 12px;
-  color: #7f8f9b;
+  color: #6c746d;
   margin-bottom: 10px;
 }
 .row {
@@ -327,22 +327,22 @@ onMounted(() => void run())
   align-items: center;
   gap: 6px;
   padding: 4px 6px 4px 10px;
-  border-radius: 999px;
+  border-radius: 2px;
   font-size: 12.5px;
   border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(13, 18, 22, 0.5);
+  background: rgba(15, 40, 30, 0.16);
 }
 .chip-x {
   border: none;
   background: transparent;
-  color: #7f8f9b;
+  color: #6c746d;
   cursor: pointer;
   font-size: 15px;
   line-height: 1;
   padding: 0 4px;
 }
 .chip-x:hover {
-  color: #ff8f88;
+  color: #b8452f;
 }
 .none {
   font-size: 12px;

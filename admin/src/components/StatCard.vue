@@ -17,32 +17,19 @@ const props = withDefaults(
   { unit: '', hint: '', icon: 'dashboard', tone: 'primary', loading: false },
 )
 
-const toneColor = computed(() => {
-  switch (props.tone) {
-    case 'success':
-      return '#3FBF8F'
-    case 'warning':
-      return '#E0A94A'
-    case 'danger':
-      return '#E4635C'
-    case 'neutral':
-      return '#7f8f9b'
-    default:
-      return '#1FA2C0'
-  }
-})
+const toneClass = computed(() => `tone-${props.tone}`)
 </script>
 
 <template>
-  <div class="stat-card">
+  <div class="stat-card" :class="toneClass">
     <div class="head">
-      <span class="icon" :style="{ color: toneColor, background: `${toneColor}1f` }">
+      <span class="label"><span class="dot" aria-hidden="true" />{{ label }}</span>
+      <span class="icon">
         <Icon :name="icon" :size="18" />
       </span>
-      <span class="label">{{ label }}</span>
     </div>
     <div class="value">
-      <NSkeleton v-if="loading" text style="width: 72px; height: 30px" />
+      <NSkeleton v-if="loading" text style="width: 84px; height: 36px" />
       <template v-else>
         <span class="num">{{ value }}</span>
         <span v-if="unit" class="unit">{{ unit }}</span>
@@ -54,61 +41,99 @@ const toneColor = computed(() => {
 
 <style scoped>
 .stat-card {
+  --tone: var(--litv-brand);
+  --tone-soft: var(--litv-brand-soft);
   position: relative;
-  padding: 16px 18px 14px;
-  border-radius: 14px;
-  background: linear-gradient(160deg, #17212a 0%, #141c22 100%);
-  border: 1px solid #1f2a32;
-  overflow: hidden;
+  padding: 18px 20px 17px;
+  border-radius: 18px;
+  background: var(--litv-panel);
+  border: 1px solid var(--litv-border);
+  box-shadow: var(--litv-shadow-sm);
+  transition:
+    transform 180ms var(--litv-ease),
+    box-shadow 180ms var(--litv-ease),
+    border-color 180ms var(--litv-ease);
 }
-.stat-card::after {
-  content: '';
-  position: absolute;
-  inset: 0 0 auto auto;
-  width: 120px;
-  height: 120px;
-  background: radial-gradient(circle at 100% 0%, rgba(31, 162, 192, 0.16), transparent 70%);
-  pointer-events: none;
+.stat-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--litv-border-strong);
+  box-shadow: var(--litv-shadow-md);
+}
+.tone-primary {
+  --tone: var(--litv-brand);
+  --tone-soft: var(--litv-brand-soft);
+}
+.tone-success {
+  --tone: var(--litv-success);
+  --tone-soft: var(--litv-success-soft);
+}
+.tone-warning {
+  --tone: #9a5a12;
+  --tone-soft: var(--litv-warning-soft);
+}
+.tone-danger {
+  --tone: var(--litv-danger);
+  --tone-soft: var(--litv-danger-soft);
+}
+.tone-neutral {
+  --tone: #7a8580;
+  --tone-soft: #eef3ef;
 }
 .head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
+}
+.label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--litv-muted);
+}
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tone);
 }
 .icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
-}
-.label {
-  font-size: 13px;
-  color: #93a5b1;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 11px;
+  color: var(--tone);
+  background: var(--tone-soft);
 }
 .value {
   display: flex;
   align-items: baseline;
   gap: 6px;
-  margin-top: 12px;
-  min-height: 32px;
+  margin-top: 8px;
+  min-height: 40px;
 }
 .num {
-  font-size: 26px;
+  font-family: var(--litv-font-sans);
+  font-size: 38px;
   font-weight: 700;
-  line-height: 1.1;
-  color: #f0f6fa;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  color: var(--litv-text);
   font-variant-numeric: tabular-nums;
 }
 .unit {
-  font-size: 13px;
-  color: #7f8f9b;
+  font-size: 12.5px;
+  color: var(--litv-muted);
 }
 .hint {
-  margin: 8px 0 0;
-  font-size: 12px;
-  color: #6c7b86;
-  line-height: 1.5;
+  margin: 10px 0 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--litv-muted);
 }
 </style>

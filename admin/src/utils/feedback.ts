@@ -75,7 +75,7 @@ export interface DangerConfirmOptions {
   onConfirm: () => void | Promise<void>
 }
 
-const LABEL_STYLE = 'color:#8b949e;font-size:12.5px;line-height:1.9;white-space:nowrap'
+const LABEL_STYLE = 'color:#6c746d;font-size:12.5px;line-height:1.9;white-space:nowrap'
 
 function row(label: string, value: string, danger = false): VNode {
   return h('p', { style: 'margin:2px 0;display:flex;gap:8px;align-items:baseline' }, [
@@ -83,7 +83,7 @@ function row(label: string, value: string, danger = false): VNode {
     h(
       'span',
       {
-        style: `font-size:13px;line-height:1.7;color:${danger ? '#e4635c' : '#d5e2ea'}`,
+        style: `font-size:13px;line-height:1.7;color:${danger ? '#b8452f' : '#1a1c1a'}`,
       },
       value,
     ),

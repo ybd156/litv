@@ -162,7 +162,7 @@ onBeforeUnmount(stopTimer)
 .lead {
   margin: 0 0 18px;
   font-size: 13px;
-  color: #93a5b1;
+  color: #6c746d;
   line-height: 1.7;
 }
 .code-box {
@@ -184,25 +184,25 @@ onBeforeUnmount(stopTimer)
   font-size: 36px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  color: #eaf6fa;
-  background: #101a20;
+  color: #1a1c1a;
+  background: #f7f9f7;
   border: 1px solid #25333d;
-  border-radius: 12px;
-  box-shadow: inset 0 0 24px rgba(31, 162, 192, 0.12);
+  border-radius: 2px;
+  box-shadow: inset 0 0 24px rgba(23, 107, 85, 0.12);
 }
 .countdown {
   margin: 16px 0 0;
   font-size: 13px;
-  color: #5fd3ea;
+  color: #176b55;
   font-variant-numeric: tabular-nums;
 }
 .countdown.expired {
-  color: #e0a94a;
+  color: #c97a1e;
 }
 .tip {
   margin: 14px 0 0;
   font-size: 12px;
-  color: #6c7b86;
+  color: #6c746d;
   line-height: 1.7;
 }
 .err {
@@ -210,7 +210,7 @@ onBeforeUnmount(stopTimer)
   align-items: center;
   justify-content: center;
   gap: 8px;
-  color: #e4635c;
+  color: #b8452f;
   font-size: 13px;
   min-height: 84px;
 }

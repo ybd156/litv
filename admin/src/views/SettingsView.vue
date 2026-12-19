@@ -346,7 +346,7 @@ onMounted(() => void load())
   margin: 0;
   font-size: 14px;
   font-weight: 600;
-  color: #dfeaf0;
+  color: #1a1c1a;
 }
 .field {
   display: flex;
@@ -356,7 +356,7 @@ onMounted(() => void load())
 }
 .tip {
   font-size: 12px;
-  color: #74838e;
+  color: #6c746d;
   line-height: 1.5;
   max-width: 420px;
 }
@@ -368,19 +368,19 @@ onMounted(() => void load())
 }
 .kv div {
   padding: 10px 12px;
-  border-radius: 10px;
-  background: #121a20;
-  border: 1px solid #1c262e;
+  border-radius: 2px;
+  background: #ffffff;
+  border: 1px solid #f7f9f7;
 }
 .kv dt {
   font-size: 12px;
-  color: #74838e;
+  color: #6c746d;
 }
 .kv dd {
   margin: 6px 0 0;
   font-size: 14px;
   font-weight: 600;
-  color: #e2ecf1;
+  color: #1a1c1a;
 }
 .logs {
   margin-top: 14px;

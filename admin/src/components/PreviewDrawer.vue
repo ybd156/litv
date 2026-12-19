@@ -64,7 +64,7 @@ const columns: DataTableColumns<PreviewItem> = [
     render: (row) =>
       h(
         'span',
-        { style: row.name ? '' : 'color:#e4635c' },
+        { style: row.name ? '' : 'color:#b8452f' },
         row.name || '（空名称）',
       ),
   },
@@ -83,7 +83,7 @@ const columns: DataTableColumns<PreviewItem> = [
     render: (row) =>
       h(
         'span',
-        { class: 'mono', style: row.url ? 'color:#8fb6c4' : 'color:#e4635c' },
+        { class: 'mono', style: row.url ? 'color:#6c746d' : 'color:#b8452f' },
         row.url || '（空地址）',
       ),
   },

@@ -4,15 +4,7 @@ import Icon from './Icon.vue'
 
 /**
  * 列表/面板的「加载中 / 出错 / 空」三态唯一实现。
- *
- * ★ 为什么必须只有这一个：以前各页面自己写「正在加载…」「没数据」「失败了」，
- * 文案、间距、能不能重试全不一样；空态还经常只写「暂无数据」——
- * 用户既不知道为什么空，也不知道下一步该点哪。
- * 约定：
- *   空态  → `empty-title` 说「为什么空」，`empty-hint` 说「下一步做什么」，`#empty-action` 给按钮
- *   错误态 → `error` 必须是服务端真实原因 + 一句「下一步」（`errorHint`），外加重试按钮
- *   加载态 → 统一 spinner + 统一文案（`loadingText`）
- * `compact` 用于展开行/抽屉这类小区域，避免 32px padding 把行撑高。
+ * 空态说明为什么空；错误态给出真实原因和下一步；加载态统一文案。
  */
 withDefaults(
   defineProps<{
@@ -23,12 +15,11 @@ withDefaults(
     empty?: boolean
     emptyTitle?: string
     emptyHint?: string
-    /** 出错时补一句「下一步怎么做」；不传就不显示（不要编原因） */
+    /** 出错时补一句「下一步怎么做」；不传就不显示 */
     errorHint?: string
     retryText?: string
     loadingText?: string
     minHeight?: number
-    /** 紧凑模式：给展开行/侧栏用，padding 和内边距都收小 */
     compact?: boolean
   }>(),
   {
@@ -102,65 +93,67 @@ defineEmits<{ (e: 'retry'): void }>()
   flex-direction: column;
   align-items: center;
   gap: 10px;
-  padding: 32px 16px;
+  padding: 42px 16px;
   text-align: center;
 }
-/* 紧凑模式：展开行里用，别让三态把整行撑得比内容还高 */
 .compact .inner {
-  padding: 14px 8px;
+  padding: 18px 8px;
   gap: 6px;
 }
 .badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 46px;
-  height: 46px;
-  border-radius: 14px;
+  width: 54px;
+  height: 54px;
+  border-radius: 18px;
+  border: 1px solid var(--litv-border);
+  background: var(--litv-panel-2);
 }
 .compact .badge {
-  width: 28px;
-  height: 28px;
-  border-radius: 9px;
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
 }
 .badge.danger {
-  color: #e4635c;
-  background: rgba(228, 99, 92, 0.14);
+  color: var(--litv-danger);
+  border-color: transparent;
+  background: var(--litv-danger-soft);
 }
 .title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  color: #e6edf2;
+  margin: 2px 0 0;
+  font-family: var(--litv-font-sans);
+  font-size: 19px;
+  font-weight: 650;
+  color: var(--litv-text);
 }
 .compact .title {
-  font-size: 13.5px;
+  font-size: 14px;
 }
 .hint {
   margin: 0;
-  max-width: 420px;
-  font-size: 13px;
-  line-height: 1.6;
-  color: #7f8f9b;
+  max-width: 440px;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--litv-muted);
 }
 .compact .hint {
   font-size: 12.5px;
 }
-/* 「下一步」那句用一点对比度，和错误原因区分开 */
 .hint.next {
-  color: #a9b8c3;
+  color: var(--litv-text-2);
 }
 .stale-note {
   display: flex;
   align-items: center;
-  gap: 7px;
-  margin: 0 0 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  font-size: 12px;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 9px 13px;
+  border-radius: 12px;
+  font-size: 12.5px;
   line-height: 1.5;
-  color: #d8a856;
-  background: rgba(224, 169, 74, 0.09);
-  border: 1px solid rgba(224, 169, 74, 0.24);
+  color: #9a5a12;
+  background: var(--litv-warning-soft);
+  border: 1px solid rgba(201, 122, 30, 0.22);
 }
 </style>

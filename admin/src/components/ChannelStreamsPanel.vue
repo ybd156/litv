@@ -143,8 +143,8 @@ onMounted(() => void load())
 .streams {
   padding: 6px 10px 12px 14px;
   background: #111920;
-  border-radius: 10px;
-  border: 1px solid #1c262e;
+  border-radius: 2px;
+  border: 1px solid #f7f9f7;
 }
 .head {
   display: flex;
@@ -154,7 +154,7 @@ onMounted(() => void load())
 }
 .head .title {
   font-size: 12.5px;
-  color: #8b9aa5;
+  color: #6c746d;
 }
 .list {
   list-style: none;
@@ -169,12 +169,12 @@ onMounted(() => void load())
   align-items: center;
   gap: 8px;
   padding: 6px 8px;
-  border-radius: 8px;
+  border-radius: 2px;
   background: #141d24;
-  border: 1px solid #1e2830;
+  border: 1px solid #eef3ef;
 }
 .idx {
-  color: #5f7280;
+  color: #6c746d;
   flex: none;
 }
 .url {
@@ -185,7 +185,7 @@ onMounted(() => void load())
 .src {
   flex: none;
   font-size: 11.5px;
-  color: #6c7b86;
+  color: #6c746d;
 }
 .add {
   display: flex;
@@ -193,20 +193,20 @@ onMounted(() => void load())
   align-items: center;
 }
 .err {
-  color: #e4635c;
+  color: #b8452f;
   font-size: 12.5px;
   margin: 0 0 8px;
 }
 /* 「上游已移除」说明：warning 色，和「加载失败」的红色区分开 */
 .warn-note {
-  color: #e0a94a;
+  color: #c97a1e;
   font-size: 12.5px;
   line-height: 1.6;
   margin: 0 0 10px;
   padding: 8px 10px;
-  border-radius: 8px;
-  background: rgba(224, 169, 74, 0.09);
-  border: 1px solid rgba(224, 169, 74, 0.26);
+  border-radius: 2px;
+  background: rgba(201, 122, 30, 0.09);
+  border: 1px solid rgba(201, 122, 30, 0.26);
 }
 .small {
   font-size: 12.5px;

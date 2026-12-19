@@ -482,12 +482,12 @@ onMounted(() => {
 .diag {
   margin: 4px 6px 8px;
   padding: 10px 12px;
-  border-radius: 10px;
-  background: rgba(139, 148, 158, 0.08);
+  border-radius: 12px;
+  background: rgba(108, 116, 109, 0.08);
 }
 .diag-head {
   font-size: 12.5px;
-  color: #e2ecf1;
+  color: #1a1c1a;
   margin-bottom: 6px;
 }
 .diag-list {
@@ -499,23 +499,23 @@ onMounted(() => {
   flex-wrap: wrap;
   gap: 10px;
   font-size: 12.5px;
-  color: #c9d6dc;
+  color: #4a5550;
 }
 .diag-name {
   min-width: 180px;
 }
 .diag-guess b {
-  color: #e2ecf1;
+  color: #1a1c1a;
 }
 .score {
   margin-left: 6px;
-  color: #2dd4bf;
+  color: #2f8a5b;
 }
 .note.warn {
-  color: #f0b429;
+  color: #c97a1e;
 }
 .muted {
-  color: #8b949e;
+  color: #6c746d;
 }
 
 .note {
@@ -524,11 +524,11 @@ onMounted(() => {
   gap: 8px;
   margin: 0 0 12px;
   padding: 9px 12px;
-  border-radius: 10px;
-  background: rgba(224, 169, 74, 0.08);
-  border: 1px solid rgba(224, 169, 74, 0.22);
+  border-radius: 12px;
+  background: rgba(201, 122, 30, 0.08);
+  border: 1px solid rgba(201, 122, 30, 0.22);
   font-size: 12.5px;
-  color: #c9a86a;
+  color: #c97a1e;
   line-height: 1.6;
 }
 .map {
@@ -542,7 +542,7 @@ onMounted(() => {
   }
 }
 .col {
-  border-radius: 14px;
+  border-radius: 16px;
   background: var(--litv-panel);
   border: 1px solid var(--litv-border);
   padding: 10px 10px 8px;
@@ -560,7 +560,7 @@ onMounted(() => {
 .col-title {
   font-size: 12.5px;
   font-weight: 600;
-  color: #c2d0d9;
+  color: #3c4a44;
   flex: none;
 }
 .only {
@@ -580,9 +580,9 @@ onMounted(() => {
   align-items: center;
   gap: 8px;
   padding: 7px 9px;
-  border-radius: 9px;
-  background: #121a20;
-  border: 1px solid #1c262e;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid #e7ece8;
   cursor: pointer;
   min-width: 0;
 }
@@ -590,52 +590,52 @@ onMounted(() => {
    否则 Tab 走到哪一行用户看不出来。 */
 .row:focus-visible {
   outline: none;
-  border-color: #35c7e6;
-  box-shadow: 0 0 0 2px rgba(53, 199, 230, 0.35);
-  background: #16212a;
+  border-color: #176b55;
+  box-shadow: 0 0 0 2px rgba(23, 107, 85, 0.35);
+  background: #ffffff;
 }
 .row:hover {
-  border-color: #2a3a44;
-  background: #16212a;
+  border-color: #cfd8d2;
+  background: #fbfdfb;
 }
 .row.active {
-  border-color: #1fa2c0;
-  background: rgba(31, 162, 192, 0.12);
+  border-color: #176b55;
+  background: rgba(23, 107, 85, 0.08);
 }
 .row.dragging {
   opacity: 0.45;
 }
 .row.target.hover {
-  border-color: #3fbf8f;
-  background: rgba(63, 191, 143, 0.12);
+  border-color: #2f8a5b;
+  background: rgba(47, 138, 91, 0.12);
 }
 .thumb {
   width: 26px;
   height: 26px;
-  border-radius: 6px;
+  border-radius: 7px;
   object-fit: cover;
   flex: none;
-  border: 1px solid #1f2a32;
+  border: 1px solid #e7ece8;
 }
 .thumb.fallback {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-size: 10.5px;
-  color: #5f7280;
-  background: #10171d;
+  color: #6c746d;
+  background: #f7f9f7;
 }
 .nm {
   flex: 1 1 auto;
   min-width: 0;
   font-size: 13px;
-  color: #dbe6ec;
+  color: #22302a;
 }
 .epg-id {
   flex: none;
   max-width: 40%;
   font-size: 11.5px;
-  color: #6f8794;
+  color: #7a867f;
 }
 .tag {
   flex: none;
@@ -645,7 +645,7 @@ onMounted(() => {
 .free {
   flex: none;
   font-size: 11px;
-  color: #5f7280;
+  color: #6c746d;
 }
 .unlink {
   flex: none;
@@ -655,18 +655,18 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   border: none;
-  border-radius: 5px;
+  border-radius: 2px;
   background: transparent;
-  color: #6c7b86;
+  color: #6c746d;
   cursor: pointer;
 }
 .unlink:hover {
-  background: rgba(228, 99, 92, 0.16);
-  color: #e4635c;
+  background: rgba(184, 69, 47, 0.16);
+  color: #b8452f;
 }
 .empty {
   font-size: 12.5px;
-  color: #5f7280;
+  color: #6c746d;
   text-align: center;
   padding: 20px 0;
   margin: 0;
@@ -674,16 +674,16 @@ onMounted(() => {
 .more {
   margin: 2px auto 4px;
   padding: 5px 12px;
-  border-radius: 8px;
-  border: 1px dashed #2a3a44;
+  border-radius: 10px;
+  border: 1px dashed #cfd8d2;
   background: transparent;
-  color: #8fb3c2;
+  color: #6c746d;
   font-size: 12px;
   cursor: pointer;
 }
 .more:hover {
-  border-color: #1fa2c0;
-  color: #cfeaf3;
+  border-color: #176b55;
+  color: #176b55;
 }
 .row.target.readonly {
   cursor: default;

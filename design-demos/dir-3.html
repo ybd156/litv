@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LITV · 今晚看什么</title>
+<style>
+  * { box-sizing: border-box; }
+  :root {
+    --bg: #f6f6f0; --ink: #101114; --blue: #2548d8; --yellow: #ffd53d; --red: #e84a2f;
+    --line: #101114; --muted: #5e6068; --paper: #ffffff;
+  }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font-family: "Arial Black", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  header { padding: 22px 36px 0; }
+  .mast { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; padding-bottom: 14px; border-bottom: 3px solid var(--line); }
+  .logo { font-size: 54px; font-weight: 900; line-height: .82; letter-spacing: -0.06em; }
+  .logo em { font-style: normal; color: var(--blue); }
+  .mast-mid { font-size: 12px; line-height: 1.5; color: var(--muted); font-family: "Segoe UI", "Microsoft YaHei", sans-serif; max-width: 300px; }
+  .mast-date { text-align: right; font-size: 12px; line-height: 1.5; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  .mast-date b { display: block; font-size: 21px; font-weight: 800; letter-spacing: -0.02em; }
+  nav { display: flex; gap: 24px; padding: 12px 0 18px; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 13.5px; font-weight: 650; }
+  nav a { color: var(--ink); text-decoration: none; position: relative; }
+  nav a.on { background: var(--ink); color: #fff; padding: 3px 10px; border-radius: 6px; }
+  nav .sp { flex: 1; }
+  nav .mock { color: #9a4a00; background: #ffe6b3; padding: 3px 9px; border-radius: 6px; font-size: 12px; }
+
+  main { padding: 8px 36px 42px; display: grid; grid-template-columns: 1.5fr .9fr; gap: 22px; }
+  .hero { grid-column: 1 / -1; display: grid; grid-template-columns: 1.35fr 1fr 1fr; gap: 16px; }
+  .hero-main { background: var(--yellow); border: 2px solid var(--line); border-radius: 18px; padding: 24px 26px 20px; box-shadow: 6px 6px 0 var(--line); display: flex; flex-direction: column; justify-content: space-between; min-height: 230px; }
+  .hero-main .k { font-size: 12px; letter-spacing: .08em; font-weight: 700; }
+  .hero-main h1 { margin: 8px 0 0; font-size: clamp(32px, 3.6vw, 50px); line-height: 1.04; letter-spacing: -0.035em; font-weight: 900; }
+  .hero-main p { margin: 12px 0 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 13.5px; font-weight: 500; line-height: 1.6; max-width: 460px; }
+  .hero-main .acts { display: flex; gap: 8px; margin-top: 18px; }
+  .btn { border: 2px solid var(--line); background: var(--ink); color: #fff; border-radius: 10px; padding: 8px 14px; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-weight: 700; font-size: 12.5px; text-decoration: none; }
+  .btn.light { background: #fff; color: var(--ink); }
+  .hero-tile { border: 2px solid var(--line); border-radius: 18px; padding: 20px 22px; display: flex; flex-direction: column; justify-content: space-between; min-height: 230px; }
+  .hero-tile.blue { background: var(--blue); color: #fff; }
+  .hero-tile.white { background: var(--paper); }
+  .hero-tile .k { font-size: 12px; font-weight: 700; letter-spacing: .06em; opacity: .82; }
+  .hero-tile .big { font-size: 62px; font-weight: 900; line-height: .9; letter-spacing: -0.05em; margin-top: 10px; }
+  .hero-tile .big small { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 14px; font-weight: 600; margin-left: 4px; letter-spacing: 0; }
+  .hero-tile p { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 12.5px; line-height: 1.55; }
+  .hero-tile.blue p { color: #dfe5ff; }
+  .hero-tile.white p { color: var(--muted); }
+  .hero-tile .redbar { height: 8px; width: 64px; background: var(--red); border-radius: 4px; margin-bottom: 10px; }
+
+  .section { border-top: 2px solid var(--line); padding-top: 12px; }
+  .sec-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px; }
+  .sec-head h2 { margin: 0; font-size: 21px; font-weight: 900; letter-spacing: -0.02em; }
+  .sec-head span { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 12px; color: var(--muted); }
+
+  .now-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .tv-card { border: 2px solid var(--line); border-radius: 14px; overflow: hidden; background: #fff; }
+  .tv-card .screen { height: 96px; padding: 12px 14px; display: flex; flex-direction: column; justify-content: space-between; color: #fff; position: relative; overflow: hidden; }
+  .tv-card .screen.a { background: var(--blue); }
+  .tv-card .screen.b { background: #17181c; }
+  .tv-card .screen .ch { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 12px; font-weight: 700; letter-spacing: .04em; opacity: .9; }
+  .tv-card .screen .name { font-size: 22px; font-weight: 900; letter-spacing: -0.02em; line-height: 1; }
+  .tv-card .screen .time { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 11.5px; opacity: .85; }
+  .tv-card .screen .bars { position: absolute; right: 12px; top: 12px; display: flex; gap: 3px; align-items: flex-end; height: 22px; }
+  .tv-card .screen .bars i { width: 4px; background: rgba(255,255,255,.65); border-radius: 2px; }
+  .tv-card .foot { padding: 9px 13px; display: flex; justify-content: space-between; align-items: center; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 12px; }
+  .tv-card .foot b { font-weight: 700; }
+  .tv-card .foot span { color: var(--muted); }
+
+  .list { display: grid; gap: 0; }
+  .item { display: flex; gap: 12px; align-items: center; padding: 11px 0; border-bottom: 1px solid #dddcd3; }
+  .item:last-child { border-bottom: 0; }
+  .item .idx { font-size: 12px; font-weight: 800; width: 28px; flex: none; color: var(--blue); font-family: "Segoe UI", sans-serif; }
+  .item .tx { flex: 1; min-width: 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  .item .tx b { display: block; font-size: 13px; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item .tx span { font-size: 12px; color: var(--muted); }
+  .item .tm { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+  .item.bad .idx { color: var(--red); }
+
+  .strip { display: grid; grid-template-columns: repeat(4, 1fr); border: 2px solid var(--line); border-radius: 16px; overflow: hidden; background: #fff; }
+  .cell { padding: 16px 18px; border-left: 2px solid var(--line); }
+  .cell:first-child { border-left: 0; }
+  .cell .l { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 12px; color: var(--muted); font-weight: 600; }
+  .cell .n { margin-top: 4px; font-size: 36px; font-weight: 900; letter-spacing: -0.04em; line-height: 1; }
+  .cell .n small { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 12px; font-weight: 600; color: var(--muted); margin-left: 3px; letter-spacing: 0; }
+  .cell.hot { background: var(--yellow); }
+  .cell.hot .l { color: #4a3a00; }
+  .cell.red { background: var(--red); color: #fff; }
+  .cell.red .l, .cell.red .n small { color: #ffe1da; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="mast">
+      <div class="logo">LIT<em>V</em></div>
+      <div class="mast-mid">你的私人电视台。<br>51 个频道，3 台设备在线。</div>
+      <div class="mast-date"><b>12.17 周四</b>晚上 20:38 · 家里一切正常</div>
+    </div>
+    <nav>
+      <a class="on" href="#">今晚</a><a href="#">源</a><a href="#">频道</a><a href="#">节目单</a><a href="#">台标</a><a href="#">终端</a><a href="#">直播</a><a href="#">日志</a><a href="#">设置</a>
+      <span class="sp"></span><span class="mock">Mock 数据 · admin</span>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="hero-main">
+        <div>
+          <div class="k">今晚的电视</div>
+          <h1>一切正常，<br>换台吧。</h1>
+          <p>客厅电视正在放 CCTV-1 综合。还有 1 个源没拉下来、1 台新电视等你批准。</p>
+        </div>
+        <div class="acts"><a class="btn" href="#">看看正在播</a><a class="btn light" href="#">导入源</a></div>
+      </div>
+      <div class="hero-tile blue">
+        <div class="k">在线终端</div>
+        <div class="big">3<small>/ 5 台</small></div>
+        <p>客厅电视、书房 iPad 在线；<br>卧室盒子 9 小时前在线。</p>
+      </div>
+      <div class="hero-tile white">
+        <div>
+          <div class="redbar"></div>
+          <div class="k" style="color:var(--red)">需要处理</div>
+          <div class="big" style="font-size:46px">1 个源<br>1 台待批</div>
+        </div>
+        <p>TVBox 直播配置 · HTTP 403 Forbidden</p>
+      </div>
+    </section>
+
+    <div class="section">
+      <div class="sec-head"><h2>现在播什么</h2><span>客厅电视 · 书房 iPad</span></div>
+      <div class="now-grid">
+        <div class="tv-card">
+          <div class="screen a">
+            <div class="ch">客厅电视 · CCTV-1 综合</div>
+            <div class="name">新闻联播</div>
+            <div class="time">19:00 – 19:30 · 已播 62%</div>
+            <div class="bars"><i style="height:8px"></i><i style="height:14px"></i><i style="height:10px"></i><i style="height:20px"></i><i style="height:16px"></i></div>
+          </div>
+          <div class="foot"><b>正在播放</b><span>换台 / 遥控 / 收藏</span></div>
+        </div>
+        <div class="tv-card">
+          <div class="screen b">
+            <div class="ch">书房 iPad · CCTV-5 体育</div>
+            <div class="name">体育新闻</div>
+            <div class="time">20:00 – 20:30 · 已播 38%</div>
+            <div class="bars"><i style="height:18px"></i><i style="height:10px"></i><i style="height:14px"></i><i style="height:8px"></i><i style="height:12px"></i></div>
+          </div>
+          <div class="foot"><b>正在播放</b><span>换台 / 遥控 / 收藏</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="sec-head"><h2>家里的事</h2><span>最近 2 天</span></div>
+      <div class="list">
+        <div class="item bad"><span class="idx">!</span><div class="tx"><b>TVBox 直播配置 拉取失败</b><span>HTTP 403 Forbidden，源站可能换了地址</span></div><span class="tm">2 天前</span></div>
+        <div class="item"><span class="idx">01</span><div class="tx"><b>央视频道 4K 源 拉取完成</b><span>解析出 22 个频道</span></div><span class="tm">12 分钟前</span></div>
+        <div class="item"><span class="idx">02</span><div class="tx"><b>客厅电视 在线心跳</b><span>Android TV · 小米电视 4A 55" · 192.168.1.21</span></div><span class="tm">1 分钟前</span></div>
+        <div class="item"><span class="idx">03</span><div class="tx"><b>卫视频道合集 拉取完成</b><span>解析出 12 个频道</span></div><span class="tm">3 小时前</span></div>
+      </div>
+    </div>
+
+    <div class="strip" style="grid-column: 1 / -1; margin-top: 18px">
+      <div class="cell hot"><div class="l">频道总数</div><div class="n">51<small>个</small></div></div>
+      <div class="cell"><div class="l">今日起播</div><div class="n">137<small>次</small></div></div>
+      <div class="cell"><div class="l">当前并发流</div><div class="n">2<small>路</small></div></div>
+      <div class="cell red"><div class="l">失效源</div><div class="n">1<small>个</small></div></div>
+    </div>
+  </main>
+</body>
+</html>

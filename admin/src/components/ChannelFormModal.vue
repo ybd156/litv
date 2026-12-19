@@ -228,6 +228,6 @@ async function submit(): Promise<void> {
 }
 .tip {
   font-size: 12px;
-  color: #74838e;
+  color: #6c746d;
 }
 </style>

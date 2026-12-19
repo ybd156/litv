@@ -136,7 +136,7 @@ async function submit(): Promise<void> {
 .tip {
   margin: 6px 0 0;
   font-size: 12px;
-  color: #74838e;
+  color: #6c746d;
   line-height: 1.5;
 }
 </style>

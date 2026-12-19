@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LITV · 导播台</title>
+<style>
+  * { box-sizing: border-box; }
+  :root {
+    --bg: #121214; --panel: #1b1c1f; --panel2: #222327; --line: #303237;
+    --ink: #f0ede6; --muted: #94938f; --amber: #ff6a2b; --amber-soft: rgba(255,106,43,.14);
+    --green: #6fd89a; --red: #ff5d55; --blue: #86a8ff;
+  }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app { display: flex; height: 100vh; overflow: hidden; }
+  .rail { width: 74px; flex: none; border-right: 1px solid var(--line); display: flex; flex-direction: column; align-items: center; padding: 18px 0; gap: 6px; background: #101012; }
+  .logo { width: 38px; height: 38px; border-radius: 10px; background: var(--amber); color: #1a0c04; font-weight: 900; font-size: 12px; display: grid; place-items: center; letter-spacing: .04em; margin-bottom: 18px; }
+  .rail button { width: 44px; height: 44px; border-radius: 12px; border: 0; background: transparent; color: #8a8985; display: grid; place-items: center; cursor: pointer; position: relative; }
+  .rail button.on { background: var(--panel2); color: var(--amber); }
+  .rail button.on::before { content: ''; position: absolute; left: -15px; top: 12px; bottom: 12px; width: 3px; border-radius: 0 3px 3px 0; background: var(--amber); }
+  .rail svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .rail .sp { flex: 1; }
+  .rail .ava { width: 34px; height: 34px; border-radius: 50%; background: #2d2f34; color: #d9d6cf; display: grid; place-items: center; font-size: 12px; font-weight: 700; }
+
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .bar { height: 62px; flex: none; display: flex; align-items: center; justify-content: space-between; padding: 0 26px; border-bottom: 1px solid var(--line); }
+  .bar-l { display: flex; align-items: baseline; gap: 12px; }
+  .bar-l b { font-size: 17px; font-weight: 650; letter-spacing: .01em; }
+  .bar-l span { font-family: "Consolas", monospace; font-size: 10.5px; color: var(--muted); letter-spacing: .12em; }
+  .bar-r { display: flex; align-items: center; gap: 16px; font-size: 12px; color: var(--muted); font-family: "Consolas", monospace; }
+  .bar-r .tag { padding: 4px 8px; border: 1px solid #5c431f; border-radius: 5px; color: #ffb07d; background: #2a1c10; font-family: inherit; }
+  .bar-r .time { color: var(--ink); font-size: 14px; letter-spacing: .05em; }
+  .content { flex: 1; overflow: auto; padding: 26px 28px 34px; }
+
+  .head { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 28px; font-weight: 700; letter-spacing: -0.015em; }
+  .head p { margin: 7px 0 0; font-size: 13px; color: var(--muted); }
+  .btns { display: flex; gap: 8px; }
+  .btn { padding: 9px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); font-size: 12.5px; font-family: inherit; cursor: pointer; }
+  .btn.acc { background: var(--amber); border-color: var(--amber); color: #1b0d04; font-weight: 700; }
+
+  .layout { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(290px, .65fr); gap: 16px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; }
+  .panel-h { display: flex; align-items: center; justify-content: space-between; padding: 15px 18px 12px; }
+  .panel-h h2 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: .02em; }
+  .panel-h .code { font-family: "Consolas", monospace; font-size: 10px; color: var(--muted); letter-spacing: .1em; }
+  .live-tag { display: inline-flex; align-items: center; gap: 6px; font-family: "Consolas", monospace; font-size: 10px; color: #ffb07d; background: var(--amber-soft); padding: 4px 8px; border-radius: 4px; }
+  .live-tag i { width: 6px; height: 6px; background: var(--amber); border-radius: 50%; }
+
+  .wall { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; padding: 0 18px 18px; }
+  .tile { position: relative; overflow: hidden; background: var(--panel2); border: 1px solid #2c2e33; border-radius: 11px; padding: 15px 15px 13px; min-height: 128px; display: flex; flex-direction: column; justify-content: space-between; }
+  .tile.on { border-color: #4a3a2a; }
+  .tile .top { display: flex; justify-content: space-between; align-items: flex-start; }
+  .tile .no { font-family: "Consolas", monospace; font-size: 10px; color: #858480; letter-spacing: .08em; }
+  .tile .st { font-size: 10px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
+  .tile .st i { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: #5c5d61; }
+  .tile.on .st { color: var(--green); } .tile.on .st i { background: var(--green); }
+  .tile .name { font-size: 17px; font-weight: 680; line-height: 1.25; letter-spacing: -0.01em; }
+  .tile .show { font-size: 11.5px; color: var(--muted); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: #26282c; }
+  .tile .bar span { display: block; height: 100%; background: var(--amber); width: 62%; }
+  .tile.hl { background: #24211d; border-color: #5a4025; }
+  .tile.hl .name { color: #ffd2ae; }
+
+  .right { display: grid; gap: 16px; align-content: start; }
+  .kpis { display: grid; grid-template-columns: 1fr 1fr; }
+  .kpi { padding: 16px 18px; border-top: 1px solid var(--line); border-left: 1px solid var(--line); }
+  .kpi:nth-child(-n+2) { border-top: 0; }
+  .kpi:nth-child(odd) { border-left: 0; }
+  .kpi .l { font-size: 11px; color: var(--muted); letter-spacing: .04em; }
+  .kpi .n { margin-top: 6px; font-family: "Consolas", monospace; font-size: 30px; font-weight: 700; line-height: 1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .kpi .n small { font-family: "Segoe UI", sans-serif; font-size: 11px; font-weight: 400; color: var(--muted); margin-left: 3px; }
+  .kpi.warn .n { color: var(--amber); }
+  .kpi.ok .n { color: var(--green); }
+
+  .alert { display: flex; gap: 12px; padding: 15px 17px; align-items: flex-start; }
+  .alert .badge { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; flex: none; font-family: "Consolas", monospace; font-size: 12px; font-weight: 700; background: var(--amber-soft); color: var(--amber); }
+  .alert h3 { margin: 0; font-size: 13px; font-weight: 650; }
+  .alert p { margin: 4px 0 0; font-size: 11.5px; line-height: 1.55; color: var(--muted); }
+  .alert a { display: inline-block; margin-top: 7px; color: var(--amber); font-size: 11.5px; text-decoration: none; }
+  .src { padding: 12px 17px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 10px; }
+  .src:first-of-type { border-top: 0; }
+  .src .id { width: 26px; height: 26px; border-radius: 7px; background: #27292d; display: grid; place-items: center; font-family: "Consolas", monospace; font-size: 10px; color: #b9b6ae; flex: none; }
+  .src .t { flex: 1; min-width: 0; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .src .s { font-family: "Consolas", monospace; font-size: 10px; color: var(--muted); white-space: nowrap; }
+  .src.bad .id { background: rgba(255,93,85,.13); color: #ff8e87; }
+
+  .bottom { display: grid; grid-template-columns: 1.55fr .65fr; gap: 16px; margin-top: 16px; }
+  .feed { display: flex; gap: 16px; padding: 13px 18px; border-top: 1px solid var(--line); align-items: baseline; }
+  .feed .ts { font-family: "Consolas", monospace; font-size: 10px; color: #7d7c78; width: 68px; flex: none; }
+  .feed .tx { font-size: 12.5px; color: #d6d3cc; }
+  .feed.warn .tx { color: #ffb07d; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="rail">
+    <div class="logo">TV</div>
+    <button class="on" title="概览"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></button>
+    <button title="源管理"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/><circle cx="18" cy="17" r="2"/></svg></button>
+    <button title="频道"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 21h8M12 5V3"/></svg></button>
+    <button title="EPG"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 10h18"/></svg></button>
+    <button title="直播"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></svg></button>
+    <button title="终端"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></button>
+    <div class="sp"></div>
+    <button title="设置"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14 3h-4l-.6 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2L10 21h4l.6-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2Z"/></svg></button>
+    <div class="ava">A</div>
+  </aside>
+
+  <div class="main">
+    <header class="bar">
+      <div class="bar-l"><b>概览</b><span>LITV / OVERVIEW</span></div>
+      <div class="bar-r"><span class="tag">MOCK 数据</span><span>admin</span><span class="time">20:38</span></div>
+    </header>
+    <div class="content">
+      <div class="head">
+        <div><h1>导播台</h1><p>4 个源 · 51 个频道 · 3 台终端在线，1 台等待批准。</p></div>
+        <div class="btns"><button class="btn">刷新</button><button class="btn acc">＋ 导入源</button></div>
+      </div>
+
+      <div class="layout">
+        <section class="panel">
+          <div class="panel-h">
+            <h2>频道监看</h2>
+            <span class="live-tag"><i></i>2 路正在播出</span>
+          </div>
+          <div class="wall">
+            <div class="tile on hl">
+              <div class="top"><span class="no">CH 01</span><span class="st"><i></i>正在播放 · 客厅电视</span></div>
+              <div><div class="name">CCTV-1 综合</div><div class="show">新闻联播 · 19:00–19:30</div></div>
+              <div class="bar"><span></span></div>
+            </div>
+            <div class="tile on">
+              <div class="top"><span class="no">CH 02</span><span class="st"><i></i>正在播放 · 书房 iPad</span></div>
+              <div><div class="name">CCTV-5 体育</div><div class="show">体育新闻 · 20:00–20:30</div></div>
+              <div class="bar"><span style="width:38%"></span></div>
+            </div>
+            <div class="tile">
+              <div class="top"><span class="no">CH 03</span><span class="st"><i></i>空闲</span></div>
+              <div><div class="name">湖南卫视</div><div class="show">下一档 · 21:10 金鹰独播剧场</div></div>
+            </div>
+            <div class="tile">
+              <div class="top"><span class="no">CH 04</span><span class="st"><i></i>空闲</span></div>
+              <div><div class="name">CCTV-6 电影</div><div class="show">下一档 · 20:45 电影</div></div>
+            </div>
+            <div class="tile">
+              <div class="top"><span class="no">CH 05</span><span class="st"><i></i>空闲</span></div>
+              <div><div class="name">东方卫视</div><div class="show">下一档 · 21:00 电视剧</div></div>
+            </div>
+            <div class="tile">
+              <div class="top"><span class="no">CH 06</span><span class="st"><i></i>空闲</span></div>
+              <div><div class="name">北京卫视</div><div class="show">下一档 · 21:05 档案</div></div>
+            </div>
+          </div>
+        </section>
+
+        <div class="right">
+          <section class="panel">
+            <div class="panel-h"><h2>今日读数</h2><span class="code">LIVE</span></div>
+            <div class="kpis">
+              <div class="kpi ok"><div class="l">在线终端</div><div class="n">3<small>/ 5 台</small></div></div>
+              <div class="kpi"><div class="l">频道总数</div><div class="n">51<small>个</small></div></div>
+              <div class="kpi"><div class="l">今日起播</div><div class="n">137<small>次</small></div></div>
+              <div class="kpi warn"><div class="l">失效源</div><div class="n">1<small>个</small></div></div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-h"><h2>需要处理</h2><span class="code">2 项</span></div>
+            <div class="alert" style="border-top:1px solid var(--line)">
+              <span class="badge">!</span>
+              <div><h3>TVBox 直播配置拉取失败</h3><p>HTTP 403 Forbidden，源站可能换了地址。</p><a href="#">查看源 →</a></div>
+            </div>
+            <div class="alert" style="border-top:1px solid var(--line)">
+              <span class="badge">?</span>
+              <div><h3>1 台新电视等待批准</h3><p>Android TV · 客厅第二台 · 192.168.1.88</p><a href="#">去批准 →</a></div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <div class="bottom">
+        <section class="panel">
+          <div class="panel-h"><h2>最近动态</h2><span class="code">ACTIVITY</span></div>
+          <div class="feed"><span class="ts">12 分钟前</span><span class="tx">源「央视频道 4K 源」拉取完成 · 22 个频道</span></div>
+          <div class="feed"><span class="ts">3 小时前</span><span class="tx">源「卫视频道合集」拉取完成 · 12 个频道</span></div>
+          <div class="feed warn"><span class="ts">2 天前</span><span class="tx">源「TVBox 直播配置」拉取失败 · HTTP 403</span></div>
+        </section>
+        <section class="panel">
+          <div class="panel-h"><h2>服务</h2><span class="code">0.9.3-dev</span></div>
+          <div class="src"><span class="id">UP</span><span class="t">运行时长</span><span class="s">1 天 13 小时</span></div>
+          <div class="src"><span class="id">ST</span><span class="t">当前并发流</span><span class="s">2 路</span></div>
+          <div class="src"><span class="id">OS</span><span class="t">系统架构</span><span class="s">linux/amd64</span></div>
+        </section>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

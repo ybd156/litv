@@ -1,9 +1,7 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from 'vue'
-import { NButton, NIcon, NMenu, NTag, useMessage, type MenuOption } from 'naive-ui'
+import { computed, ref } from 'vue'
+import { NButton, useMessage } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
-import Icon from '@/components/Icon.vue'
-import type { IconName } from '@/components/icons'
 import { mockEnabled } from '@/api/mockMode'
 import { adminToken, setAdminToken } from '@/api/http'
 import { logoutAdmin } from '@/api/modules/system'
@@ -14,7 +12,6 @@ const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 
-const collapsed = ref(false)
 const isMock = mockEnabled()
 // 只有「密码/应急登录」才有可注销的服务端会话。
 // 从飞牛桌面进来的身份由网关注入，本应用既拿不到也注销不了它。
@@ -24,7 +21,6 @@ const loggingOut = ref(false)
 interface NavItem {
   key: string
   label: string
-  icon: IconName
   /** 边缘部署里没有对应物，直接不显示（路由那边也会拦） */
   edgeUnsupported?: boolean
   /** 反过来：只有边缘部署才有（NAS 上没有这个接口） */
@@ -32,34 +28,33 @@ interface NavItem {
 }
 
 const navItems: NavItem[] = [
-  { key: 'dashboard', label: '概览', icon: 'dashboard' },
-  { key: 'sources', label: '源管理', icon: 'sources' },
-  { key: 'channels', label: '频道管理', icon: 'channels' },
-  { key: 'blocked', label: '屏蔽', icon: 'close', edgeOnly: true },
-  { key: 'epg', label: 'EPG 管理', icon: 'epg' },
-  { key: 'logos', label: '台标', icon: 'image' },
-  { key: 'logs', label: '日志', icon: 'logs', edgeUnsupported: true },
-  { key: 'live', label: '直播预览', icon: 'preview', edgeUnsupported: true },
-  { key: 'devices', label: '终端设备', icon: 'devices' },
-  { key: 'settings', label: '系统设置', icon: 'settings', edgeUnsupported: true },
+  { key: 'dashboard', label: '概览' },
+  { key: 'sources', label: '源管理' },
+  { key: 'channels', label: '频道管理' },
+  { key: 'blocked', label: '屏蔽', edgeOnly: true },
+  { key: 'epg', label: 'EPG 管理' },
+  { key: 'logos', label: '台标' },
+  { key: 'logs', label: '日志', edgeUnsupported: true },
+  { key: 'live', label: '直播预览', edgeUnsupported: true },
+  { key: 'devices', label: '终端设备' },
+  { key: 'settings', label: '系统设置', edgeUnsupported: true },
 ]
 
-function renderIcon(name: IconName) {
-  return () => h(NIcon, { size: 18 }, { default: () => h(Icon, { name, size: 18 }) })
-}
-
-const menuOptions = computed<MenuOption[]>(() =>
+const visibleNav = computed(() =>
   navItems
     .filter((i) => !(isEdge() && i.edgeUnsupported))
-    .filter((i) => !(!isEdge() && i.edgeOnly))
-    .map((i) => ({ key: i.key, label: i.label, icon: renderIcon(i.icon) })),
+    .filter((i) => !(!isEdge() && i.edgeOnly)),
 )
 
 const activeKey = computed(() => (typeof route.name === 'string' ? route.name : 'dashboard'))
-const currentTitle = computed(() => (route.meta.title as string | undefined) ?? '')
+
+const hour = new Date().getHours()
+const greeting = hour < 5 ? '夜深了' : hour < 11 ? '早上好' : hour < 13 ? '中午好' : hour < 18 ? '下午好' : '晚上好'
+const userName = computed(() => session.me?.username ?? '未登录')
+const avatarText = computed(() => (userName.value.trim()[0] ?? 'L').toUpperCase())
 
 function onSelect(key: string): void {
-  void router.push({ name: key })
+  if (key !== activeKey.value) void router.push({ name: key })
 }
 
 /**
@@ -86,215 +81,319 @@ async function logout(): Promise<void> {
   if (revoked) message.success('已退出登录')
   else message.warning('本地已退出；服务端会话可能仍然有效，请检查网络后再退出一次')
 }
-
-onMounted(() => {
-  if (window.innerWidth < 1080) collapsed.value = true
-})
 </script>
 
 <template>
   <div class="shell">
-    <aside class="sider" :class="{ collapsed }">
-      <div class="brand">
-        <span class="logo">LITV</span>
-        <span v-if="!collapsed" class="sub">管理台</span>
-      </div>
-
-      <NMenu
-        :value="activeKey"
-        :options="menuOptions"
-        :collapsed="collapsed"
-        :collapsed-width="64"
-        :collapsed-icon-size="20"
-        :indent="18"
-        @update:value="onSelect"
-      />
-
-      <div class="sider-foot">
-        <NButton
-          quaternary
-          size="tiny"
-          block
-          :aria-label="collapsed ? '展开侧边栏' : '收起侧边栏'"
-          :aria-expanded="!collapsed"
-          @click="collapsed = !collapsed"
-        >
-          {{ collapsed ? '»' : '« 收起' }}
-        </NButton>
-      </div>
-    </aside>
-
-    <div class="main">
-      <header class="topbar">
-        <div class="crumb">
-          <span class="dot" />
-          <span>{{ currentTitle }}</span>
-        </div>
-        <div class="right">
-          <NTag v-if="isMock" size="small" :bordered="false" type="warning">Mock 数据</NTag>
-          <span class="user">
-            <Icon name="user" :size="15" />
-            <span class="name">{{ session.me?.username ?? '未登录' }}</span>
-            <NTag v-if="session.me?.is_admin" size="tiny" :bordered="false" type="success">管理员</NTag>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <button type="button" class="brand" aria-label="LITV 概览" @click="onSelect('dashboard')">
+          <span class="brand-mark" aria-hidden="true">
+            <span class="brand-dot" />
+            <span class="brand-dot small" />
           </span>
+          <span class="brand-text">
+            <span class="brand-name">LITV</span>
+            <span class="brand-sub">私人电视</span>
+          </span>
+        </button>
+
+        <nav class="nav" aria-label="主导航">
+          <button
+            v-for="item in visibleNav"
+            :key="item.key"
+            type="button"
+            class="nav-item"
+            :class="{ active: activeKey === item.key }"
+            :aria-current="activeKey === item.key ? 'page' : undefined"
+            @click="onSelect(item.key)"
+          >
+            {{ item.label }}
+          </button>
+        </nav>
+
+        <div class="right">
+          <span v-if="isMock" class="mock-pill">Mock 数据</span>
+          <span class="greet">{{ greeting }}，{{ userName }}</span>
+          <span class="avatar" aria-hidden="true">{{ avatarText }}</span>
           <NButton
             v-if="hasPasswordSession"
             quaternary
-            size="tiny"
+            size="small"
             :loading="loggingOut"
             @click="logout"
           >
-            退出登录
+            退出
           </NButton>
         </div>
-      </header>
+      </div>
+    </header>
 
-      <!--
-        只读提示：非管理员在服务端是「GET 放行、非 GET 403」，
-        所以页面看得见、按钮点下去才报错。这条横幅把那句话提前说出来，
-        并且各页面的写操作按钮已经 :disabled="!canWrite"。
-        权限判定仍然只认服务端，前端不拦路由。
-      -->
-      <div v-if="session.state === 'ready' && !canWrite" class="readonly-bar">
-        <Icon name="warning" :size="14" />
+    <!--
+      只读提示：非管理员在服务端是「GET 放行、非 GET 403」，
+      所以页面看得见、按钮点下去才报错。这条横幅把那句话提前说出来，
+      并且各页面的写操作按钮已经 :disabled="!canWrite"。
+      权限判定仍然只认服务端，前端不拦路由。
+    -->
+    <div v-if="session.state === 'ready' && !canWrite" class="readonly-wrap">
+      <div class="readonly-bar" role="status">
+        <span class="readonly-dot" aria-hidden="true" />
         <span>
           当前账号不是管理员：只能查看。保存 / 删除 / 停用这类操作会被服务端拒绝（403），
           请用管理员账号从飞牛桌面进入。
         </span>
       </div>
-
-      <main class="content">
-        <router-view v-slot="{ Component }">
-          <component :is="Component" />
-        </router-view>
-      </main>
     </div>
+
+    <main class="content">
+      <router-view v-slot="{ Component }">
+        <component :is="Component" />
+      </router-view>
+    </main>
   </div>
 </template>
 
 <style scoped>
 .shell {
-  display: flex;
-  height: 100vh;
-  overflow: hidden;
+  min-height: 100vh;
   background: var(--litv-bg);
 }
-.sider {
-  width: 208px;
-  flex: none;
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: rgba(255, 255, 255, 0.92);
+  border-bottom: 1px solid var(--litv-border);
+  backdrop-filter: saturate(1.15) blur(12px);
+}
+.topbar-inner {
+  max-width: 1320px;
+  margin: 0 auto;
+  min-height: 68px;
+  padding: 0 28px;
   display: flex;
-  flex-direction: column;
-  background: #101820;
-  border-right: 1px solid #1c262e;
-  transition: width 0.18s ease;
-  padding: 0 8px;
+  align-items: center;
+  gap: 20px;
 }
-.sider.collapsed {
-  width: 72px;
-}
+
 .brand {
-  height: 58px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  color: var(--litv-text);
+  text-align: left;
+}
+.brand-mark {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: 11px;
+  background: var(--litv-brand);
+  box-shadow: 0 6px 14px -8px rgba(23, 107, 85, 0.7);
+}
+.brand-dot {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ffffff;
+}
+.brand-dot.small {
+  left: 21px;
+  top: 17px;
+  width: 5px;
+  height: 5px;
+  opacity: 0.72;
+}
+.brand-text {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  padding: 0 10px;
-  flex: none;
+  white-space: nowrap;
 }
-.logo {
-  font-size: 17px;
+.brand-name {
+  font-size: 21px;
   font-weight: 800;
-  letter-spacing: 3px;
-  color: #eaf6fa;
+  letter-spacing: -0.02em;
+  line-height: 1;
+  color: var(--litv-text);
 }
-.sub {
+.brand-sub {
   font-size: 12px;
-  color: #5f7280;
-  letter-spacing: 1px;
+  color: var(--litv-muted);
 }
-.sider-foot {
-  margin-top: auto;
-  padding: 10px 4px 14px;
-}
-.main {
+
+.nav {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
-.topbar {
-  height: 58px;
+.nav-item:first-child {
+  margin-left: auto;
+}
+.nav-item:last-child {
+  margin-right: auto;
+}
+.nav::-webkit-scrollbar {
+  display: none;
+}
+.nav-item {
   flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 22px;
-  border-bottom: 1px solid #1c262e;
-  background: rgba(16, 24, 32, 0.72);
-  backdrop-filter: blur(6px);
-}
-.crumb {
-  display: flex;
-  align-items: center;
-  gap: 9px;
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--litv-text-2);
   font-size: 14px;
-  font-weight: 600;
-  color: #d5e2ea;
+  font-weight: 550;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--litv-ease),
+    color 150ms var(--litv-ease);
 }
-.dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--litv-brand);
-  box-shadow: 0 0 10px rgba(31, 162, 192, 0.9);
+.nav-item:hover {
+  background: var(--litv-panel-2);
+  color: var(--litv-text);
 }
+.nav-item.active {
+  background: var(--litv-brand-soft);
+  color: var(--litv-brand);
+  font-weight: 650;
+}
+
 .right {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.user {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  color: #a9b8c3;
-}
-.user .name {
-  font-weight: 500;
-}
-.content {
-  flex: 1 1 auto;
-  overflow: auto;
-  padding: 20px 22px 40px;
-}
-/* 只读横幅：用 warning 色，和 danger 区分开——这不是错误，是权限事实 */
-.readonly-bar {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 22px;
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: #e0a94a;
-  background: rgba(224, 169, 74, 0.09);
-  border-bottom: 1px solid rgba(224, 169, 74, 0.26);
+  gap: 10px;
 }
-@media (max-width: 760px) {
-  .topbar {
-    padding: 0 12px;
+.mock-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--litv-warning-soft);
+  color: #9a5a12;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.greet {
+  font-size: 13px;
+  color: var(--litv-text-2);
+  white-space: nowrap;
+}
+.avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--litv-brand-soft);
+  color: var(--litv-brand);
+  font-size: 13px;
+  font-weight: 700;
+  flex: none;
+}
+
+.readonly-wrap {
+  max-width: 1320px;
+  margin: 16px auto 0;
+  padding: 0 28px;
+}
+.readonly-bar {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 15px;
+  border-radius: 14px;
+  background: var(--litv-warning-soft);
+  border: 1px solid rgba(201, 122, 30, 0.2);
+  color: #9a5a12;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.readonly-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--litv-warning);
+}
+
+.content {
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 26px 28px 64px;
+  animation: litv-rise 380ms var(--litv-ease) both;
+}
+
+@media (max-width: 1080px) {
+  .greet {
+    display: none;
   }
-  .user .name {
-    max-width: 72px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+}
+@media (max-width: 1120px) {
+  .topbar-inner {
+    gap: 12px;
+    padding: 0 20px;
+  }
+  .brand-sub {
+    display: none;
+  }
+  .nav-item {
+    padding: 8px 11px;
+    font-size: 13px;
+  }
+}
+@media (max-width: 820px) {
+  .topbar-inner {
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 10px 16px 0;
+  }
+  .brand {
+    order: 1;
+  }
+  .right {
+    order: 2;
+    margin-left: auto;
+  }
+  .nav {
+    order: 3;
+    flex: 0 0 100%;
+    justify-content: flex-start;
+    padding: 2px 0 8px;
   }
   .content {
-    padding: 16px 12px 32px;
+    padding: 18px 16px 48px;
   }
-  .readonly-bar {
-    padding: 8px 12px;
+  .readonly-wrap {
+    padding: 0 16px;
+  }
+}
+@media (max-width: 640px) {
+  .brand-sub {
+    display: none;
   }
 }
 </style>

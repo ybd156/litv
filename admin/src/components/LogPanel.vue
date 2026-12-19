@@ -176,9 +176,9 @@ onBeforeUnmount(() => {
   max-height: 420px;
   overflow: auto;
   padding: 10px 12px;
-  border-radius: 11px;
+  border-radius: 2px;
   background: #0b1116;
-  border: 1px solid #1c262e;
+  border: 1px solid #f7f9f7;
   font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace;
   font-size: 12px;
   line-height: 1.7;
@@ -191,10 +191,10 @@ onBeforeUnmount(() => {
   color: #a8bcc7;
 }
 .log-line.error {
-  color: #e4635c;
+  color: #b8452f;
 }
 .log-line.warn {
-  color: #d8a856;
+  color: #c97a1e;
 }
 .no {
   flex: none;
@@ -210,10 +210,10 @@ onBeforeUnmount(() => {
 .stale-note {
   margin-bottom: 8px;
   padding: 6px 10px;
-  border-radius: 8px;
+  border-radius: 2px;
   font-size: 12px;
-  color: #d8a856;
-  background: rgba(224, 169, 74, 0.09);
-  border: 1px solid rgba(224, 169, 74, 0.24);
+  color: #c97a1e;
+  background: rgba(201, 122, 30, 0.09);
+  border: 1px solid rgba(201, 122, 30, 0.24);
 }
 </style>

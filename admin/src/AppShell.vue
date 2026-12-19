@@ -59,9 +59,15 @@ onUnmounted(() => {
   <RouterView v-if="route.meta.bare" />
 
   <div v-else-if="session.state === 'loading'" class="splash">
-    <div class="mark">LITV</div>
-    <NSpin size="large" />
-    <p class="tip">正在确认你的身份…</p>
+    <div class="splash-card">
+      <div class="mark">
+        <span class="mark-icon"><span class="mark-dot" /><span class="mark-dot small" /></span>
+        <span class="mark-name">LITV</span>
+        <span class="mark-tag">私人电视</span>
+      </div>
+      <NSpin size="large" />
+      <p class="tip">正在确认你的身份…</p>
+    </div>
   </div>
 
   <SetupView v-else-if="needSetup" />
@@ -71,10 +77,15 @@ onUnmounted(() => {
   <NotAuthorizedView v-else-if="session.state === 'unauthenticated'" />
 
   <div v-else-if="session.state === 'error'" class="splash">
-    <div class="mark">LITV</div>
-    <p class="tip strong">没连上 LITV 服务</p>
-    <p class="tip">{{ session.error }}</p>
-    <NButton type="primary" size="small" @click="loadSession">重试</NButton>
+    <div class="splash-card error">
+      <div class="mark">
+        <span class="mark-icon"><span class="mark-dot" /><span class="mark-dot small" /></span>
+        <span class="mark-name">LITV</span>
+      </div>
+      <p class="tip strong">没连上 LITV 服务</p>
+      <p class="tip">{{ session.error }}</p>
+      <NButton type="primary" size="large" @click="loadSession">重试</NButton>
+    </div>
   </div>
 
   <AdminLayout v-else />
@@ -84,30 +95,74 @@ onUnmounted(() => {
 .splash {
   height: 100vh;
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 14px;
-  background: radial-gradient(1200px 600px at 50% -10%, #16242c 0%, #0d1216 60%);
+  padding: 24px;
+  background:
+    radial-gradient(820px 480px at 88% -10%, rgba(23, 107, 85, 0.1), transparent 62%),
+    var(--litv-bg);
+}
+.splash-card {
+  width: min(100%, 420px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 36px 32px;
+  border-radius: 24px;
+  background: var(--litv-panel);
+  border: 1px solid var(--litv-border);
+  box-shadow: 0 32px 70px -45px rgba(15, 40, 30, 0.35);
 }
 .mark {
-  font-size: 30px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--litv-text);
+}
+.mark-icon {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  background: var(--litv-brand-soft);
+}
+.mark-dot {
+  position: absolute;
+  left: 9px;
+  top: 9px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--litv-brand);
+}
+.mark-dot.small {
+  left: 20px;
+  top: 16px;
+  width: 5px;
+  height: 5px;
+  opacity: 0.55;
+}
+.mark-name {
+  font-size: 22px;
   font-weight: 800;
-  letter-spacing: 6px;
-  color: #eaf6fa;
-  text-shadow: 0 0 32px rgba(31, 162, 192, 0.55);
+  letter-spacing: -0.02em;
+}
+.mark-tag {
+  font-size: 12px;
+  color: var(--litv-muted);
 }
 .tip {
   margin: 0;
   font-size: 13px;
-  color: #7f8f9b;
+  color: var(--litv-muted);
   max-width: 420px;
   text-align: center;
   line-height: 1.7;
 }
 .tip.strong {
-  font-size: 15px;
-  color: #e6edf2;
-  font-weight: 600;
+  font-size: 17px;
+  color: var(--litv-text);
+  font-weight: 700;
 }
 </style>

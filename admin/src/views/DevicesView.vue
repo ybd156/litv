@@ -384,7 +384,7 @@ onMounted(() => {
           :columns="columns"
           :data="devices"
           :row-key="(row: Device) => row.id"
-          :scroll-x="1220"
+          :scroll-x="1160"
           :bordered="false"
           size="small"
           striped
@@ -402,9 +402,9 @@ onMounted(() => {
 .edge-info {
   padding: 12px 14px;
   margin-bottom: 14px;
-  border-radius: 13px;
-  background: rgba(31, 162, 192, 0.07);
-  border: 1px solid rgba(31, 162, 192, 0.2);
+  border-radius: 2px;
+  background: rgba(23, 107, 85, 0.07);
+  border: 1px solid rgba(23, 107, 85, 0.2);
 }
 .edge-row {
   display: flex;
@@ -412,8 +412,8 @@ onMounted(() => {
   justify-content: space-between;
   gap: 12px;
   padding: 8px 10px;
-  border-radius: 9px;
-  background: rgba(13, 18, 22, 0.45);
+  border-radius: 2px;
+  background: rgba(15, 40, 30, 0.16);
   margin-bottom: 6px;
 }
 .edge-row:last-child {
@@ -421,13 +421,13 @@ onMounted(() => {
 }
 .edge-k {
   font-size: 12px;
-  color: #7f8f9b;
+  color: #6c746d;
   margin-bottom: 3px;
 }
 .edge-v {
   font-size: 17px;
   letter-spacing: 2px;
-  color: #eaf6fa;
+  color: #1a1c1a;
 }
 .edge-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -436,7 +436,7 @@ onMounted(() => {
 .edge-hint {
   flex: none;
   font-size: 11.5px;
-  color: #7f8f9b;
+  color: #6c746d;
   max-width: 46%;
   text-align: right;
   line-height: 1.5;
@@ -444,19 +444,20 @@ onMounted(() => {
 .edge-warn {
   padding: 8px 10px;
   margin-bottom: 8px;
-  border-radius: 9px;
+  border-radius: 2px;
   font-size: 12.5px;
   line-height: 1.7;
-  color: #ffcf8a;
-  background: rgba(224, 169, 74, 0.1);
-  border: 1px solid rgba(224, 169, 74, 0.3);
+  color: #c97a1e;
+  background: rgba(201, 122, 30, 0.1);
+  border: 1px solid rgba(201, 122, 30, 0.3);
 }
 .pending {
-  padding: 12px 14px;
-  margin-bottom: 14px;
-  border-radius: 13px;
-  background: rgba(224, 169, 74, 0.09);
-  border: 1px solid rgba(224, 169, 74, 0.26);
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  border-radius: 16px;
+  background: #fffcf5;
+  border: 1px solid rgba(201, 122, 30, 0.24);
+  box-shadow: 0 1px 2px rgba(22, 42, 32, 0.04);
 }
 .pending-head {
   display: flex;
@@ -464,7 +465,7 @@ onMounted(() => {
   gap: 8px;
   font-size: 13px;
   font-weight: 600;
-  color: #e0a94a;
+  color: #c97a1e;
   margin-bottom: 10px;
 }
 .pending-row {
@@ -472,10 +473,11 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  background: rgba(13, 18, 22, 0.45);
-  margin-bottom: 6px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid rgba(201, 122, 30, 0.16);
+  margin-bottom: 8px;
 }
 .pending-row:last-child {
   margin-bottom: 0;
@@ -488,12 +490,12 @@ onMounted(() => {
 }
 .pending-row .nm {
   font-size: 13px;
-  color: #e2ecf1;
+  color: #1a1c1a;
   font-weight: 500;
 }
 .pending-row .sub {
   font-size: 11.5px;
-  color: #8b9aa5;
+  color: #6c746d;
 }
 .summary {
   display: flex;
@@ -502,7 +504,7 @@ onMounted(() => {
 }
 .table-wrap {
   padding: 6px 6px 2px;
-  overflow: hidden;
+  overflow-x: auto;
 }
 :deep(.dev-cell) {
   display: flex;
@@ -512,11 +514,11 @@ onMounted(() => {
   min-width: 0;
 }
 :deep(.dev-cell .nm) {
-  color: #e2ecf1;
+  color: #1a1c1a;
   font-weight: 500;
 }
 :deep(.dev-cell .sub) {
   font-size: 11.5px;
-  color: #74838e;
+  color: #6c746d;
 }
 </style>
